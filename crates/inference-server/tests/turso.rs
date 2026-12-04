@@ -1,0 +1,275 @@
+use std::sync::Arc;
+
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use inference_server::app::build_api;
+use inference_server::crypto::MasterKey;
+use inference_server::store::turso::TursoStore;
+use inference_server::store::{DeploymentRecord, ModelRecord, ProviderRecord, Store, UserRecord};
+use inference_server::tokens::TokenStore;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+async fn upstream() -> String {
+    async fn chat() -> Response {
+        let chunk = json!({
+            "id": "chatcmpl-upstream",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "upstream-model",
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "pong"}, "finish_reason": null}]
+        });
+        let usage = json!({
+            "id": "chatcmpl-upstream",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "upstream-model",
+            "choices": [],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+        });
+        let body = format!("data: {chunk}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            body,
+        )
+            .into_response()
+    }
+    async fn embeddings() -> Response {
+        (
+            StatusCode::OK,
+            axum::Json(json!({
+                "object": "list",
+                "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+                "model": "upstream-model",
+                "usage": {"prompt_tokens": 3, "total_tokens": 3}
+            })),
+        )
+            .into_response()
+    }
+    let app = axum::Router::new()
+        .route("/v1/chat/completions", post(chat))
+        .route("/v1/embeddings", post(embeddings));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{address}/v1")
+}
+
+async fn seed(store: &Arc<dyn Store>) -> String {
+    let upstream = upstream().await;
+    let user_id = Uuid::now_v7();
+    store
+        .insert_user(&UserRecord {
+            id: user_id,
+            email: "turso@example.com".to_string(),
+            name: "Turso".to_string(),
+            role: "admin".to_string(),
+            disabled: false,
+            created_at: time::OffsetDateTime::now_utc(),
+            last_login_at: None,
+        })
+        .await
+        .unwrap();
+    let provider_id = Uuid::now_v7();
+    store
+        .insert_provider(&ProviderRecord {
+            id: provider_id,
+            name: "fake".to_string(),
+            kind: "openai".to_string(),
+            base_url: upstream,
+            api_key_ciphertext: None,
+            headers: json!({}),
+            timeout_ms: None,
+            enabled: true,
+            created_at: time::OffsetDateTime::now_utc(),
+        })
+        .await
+        .unwrap();
+    store
+        .insert_model(&ModelRecord {
+            id: "turso-model".to_string(),
+            name: "Turso Model".to_string(),
+            description: None,
+            context_length: Some(8192),
+            max_completion_tokens: None,
+            pricing: None,
+            capabilities: json!({"chat": true, "streaming": true, "embeddings": true}),
+            supported_parameters: vec![],
+            policy: json!({}),
+            enabled: true,
+            created_at: time::OffsetDateTime::now_utc(),
+        })
+        .await
+        .unwrap();
+    store
+        .insert_deployment(&DeploymentRecord {
+            id: Uuid::now_v7(),
+            model_id: "turso-model".to_string(),
+            provider_id,
+            upstream_model: "upstream-model".to_string(),
+            weight: 1,
+            priority: 0,
+            capabilities: json!({"chat": true, "streaming": true, "embeddings": true}),
+            pricing: None,
+            timeout_ms: None,
+            enabled: true,
+            created_at: time::OffsetDateTime::now_utc(),
+        })
+        .await
+        .unwrap();
+    TokenStore::new(store.clone())
+        .create(
+            user_id,
+            "turso",
+            vec!["*".to_string()],
+            None,
+            "bodies",
+            1.0,
+            None,
+        )
+        .await
+        .unwrap()
+        .plaintext
+}
+
+#[tokio::test]
+async fn turso_backend_serves_and_logs_requests() {
+    let path = format!("/tmp/opencode/turso-{}.db", Uuid::now_v7().simple());
+    let _ = std::fs::remove_file(&path);
+    let store: Arc<dyn Store> = Arc::new(TursoStore::open(&path).await.unwrap());
+    store.migrate().await.unwrap();
+    let token = seed(&store).await;
+    let master_key = MasterKey::new([9u8; 32]);
+    let (app, _engine, _inference) = build_api(store.clone(), &master_key).await.unwrap();
+
+    let models = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/v1/models")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(models.status(), StatusCode::OK);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from(
+                    json!({
+                        "model": "turso-model",
+                        "messages": [{"role": "user", "content": "ping"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "pong");
+    assert_eq!(body["usage"]["total_tokens"], 7);
+
+    let stats = store.dashboard_stats().await.unwrap();
+    assert_eq!(stats.requests, 1);
+    assert_eq!(stats.tokens, 7);
+    let logs = store.request_logs(10).await.unwrap();
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].model, "turso-model");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn turso_backend_runs_batch_jobs() {
+    let path = format!("/tmp/opencode/turso-batch-{}.db", Uuid::now_v7().simple());
+    let _ = std::fs::remove_file(&path);
+    let store: Arc<dyn Store> = Arc::new(TursoStore::open(&path).await.unwrap());
+    store.migrate().await.unwrap();
+    let token = seed(&store).await;
+    let master_key = MasterKey::new([9u8; 32]);
+    let (app, _engine, inference) = build_api(store.clone(), &master_key).await.unwrap();
+    inference_server::batch::spawn_worker(store.clone(), inference);
+
+    let jsonl = "{\"custom_id\":\"one\",\"method\":\"POST\",\"url\":\"/v1/chat/completions\",\"body\":{\"model\":\"turso-model\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}]}}\n";
+    let boundary = "turso-boundary";
+    let multipart = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nbatch\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"batch.jsonl\"\r\nContent-Type: application/jsonl\r\n\r\n{jsonl}\r\n--{boundary}--\r\n"
+    );
+    let file = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/files")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(multipart))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(file.status(), StatusCode::OK);
+    let file: Value =
+        serde_json::from_slice(&to_bytes(file.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let input = file["id"].as_str().unwrap();
+
+    let batch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/batches")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from(json!({"input_file_id": input, "endpoint": "/v1/chat/completions", "completion_window": "24h"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(batch.status(), StatusCode::OK);
+    let batch: Value =
+        serde_json::from_slice(&to_bytes(batch.into_body(), usize::MAX).await.unwrap()).unwrap();
+    let id = batch["id"].as_str().unwrap().to_string();
+
+    let mut completed = None;
+    for _ in 0..100 {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/batches/{id}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let value: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        if value["status"] == "completed" {
+            completed = Some(value);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(completed.is_some(), "batch did not complete");
+    let _ = std::fs::remove_file(&path);
+}

@@ -14,7 +14,9 @@ FROM debian:bookworm-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
-RUN useradd --system --uid 10001 --create-home app
+RUN useradd --system --uid 10001 --create-home app \
+    && mkdir -p /data \
+    && chown app:app /data
 WORKDIR /app
 COPY --from=builder /app/target/release/inference-server /app/inference-server
 COPY --from=builder /app/target/release/assets /app/assets

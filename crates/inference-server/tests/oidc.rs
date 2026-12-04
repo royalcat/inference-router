@@ -1,9 +1,11 @@
 use std::str::FromStr;
+use std::sync::Arc;
 
 use axum::Json;
 use axum::routing::get;
 use inference_server::config::OidcConfig;
 use inference_server::oidc::OidcClient;
+use inference_server::store::postgres::PostgresStore;
 use serde_json::{Value, json};
 use sqlx::Row;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -30,7 +32,10 @@ async fn pool() -> sqlx::PgPool {
         .connect_with(options)
         .await
         .unwrap();
-    sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+    sqlx::migrate!("./migrations/postgres")
+        .run(&pool)
+        .await
+        .unwrap();
     pool
 }
 
@@ -63,7 +68,8 @@ async fn begin_stores_state_and_builds_pkce_url() {
         },
         vec![],
     );
-    let url = client.begin(&pool, "/").await.unwrap();
+    let store: Arc<dyn inference_server::store::Store> = Arc::new(PostgresStore::new(pool.clone()));
+    let url = client.begin(&store, "/").await.unwrap();
     assert!(url.starts_with("https://id.example.com/authorize?"));
     assert!(url.contains("client_id=router"));
     assert!(url.contains("code_challenge_method=S256"));

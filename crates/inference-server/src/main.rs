@@ -27,10 +27,10 @@ async fn main() -> anyhow::Result<()> {
             .and_then(|index| args.get(index + 1))
             .cloned()
             .unwrap_or_else(|| "admin@example.com".to_string());
-        let db = Db::connect(&config.database_url).await?;
+        let db = Db::connect(&config.database_url, config.db_backend.as_deref()).await?;
         db.migrate().await?;
         let (_user_id, token) =
-            inference_server::bootstrap::create(&db.pool, &email, "admin").await?;
+            inference_server::bootstrap::create(&db.store(), &email, "admin").await?;
         let base = config
             .public_url
             .clone()
@@ -38,16 +38,17 @@ async fn main() -> anyhow::Result<()> {
         println!("Open {base}/login/bootstrap?token={token}");
         return Ok(());
     }
-    let db = Db::connect(&config.database_url).await?;
+    let db = Db::connect(&config.database_url, config.db_backend.as_deref()).await?;
     db.migrate().await?;
     let master_key = MasterKey::new(config.master_key);
-    let (api, engine, inference) = build_api(db.pool.clone(), &master_key).await?;
-    inference_server::batch::spawn_worker(db.pool.clone(), inference);
+    let store = db.store();
+    let (api, engine, inference) = build_api(store.clone(), &master_key).await?;
+    inference_server::batch::spawn_worker(store.clone(), inference);
     let oidc = config
         .oidc
         .clone()
         .map(|settings| OidcClient::new(settings, config.admin_emails.clone()));
-    let web = WebApp::new(db.pool.clone(), config.clone(), master_key, oidc, engine);
+    let web = WebApp::new(store, config.clone(), master_key, oidc, engine);
     let app = ui::router(web, api);
     for route in app.routes() {
         tracing::debug!(path = route.path().as_str(), "registered route");

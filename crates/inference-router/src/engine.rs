@@ -14,6 +14,7 @@ use inference_api::types::{
 
 use crate::catalog::{Catalog, ProviderKind};
 use crate::client::ProviderClient;
+use crate::client::ollama::OllamaClient;
 use crate::client::openai::OpenAiCompatibleClient;
 use crate::policy::{RoutePlan, should_fallback};
 
@@ -30,6 +31,7 @@ impl ProviderRegistry {
                 ProviderKind::OpenAi | ProviderKind::SystemOne => {
                     Arc::new(OpenAiCompatibleClient::new(provider)?)
                 }
+                ProviderKind::Ollama => Arc::new(OllamaClient::new(provider)?),
                 ProviderKind::Anthropic => {
                     return Err(ApiError::unsupported(format!(
                         "anthropic provider {} is not wired yet",

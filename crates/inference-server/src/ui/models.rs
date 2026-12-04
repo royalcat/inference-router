@@ -1,7 +1,6 @@
 //! Virtual models and deployments.
 
 use serde::Deserialize;
-use sqlx::Row;
 use topcoat::Result;
 use topcoat::context::{Cx, context};
 use topcoat::router::content::Form;
@@ -95,69 +94,50 @@ struct DeploymentRow {
 #[page]
 async fn page(cx: &Cx) -> Result<impl View> {
     let app = context::<WebApp>(cx);
-    require_admin(cx, &app.pool).await?;
-    let rows = sqlx::query(
-        r#"
-        select m.id, m.name, m.context_length, m.capabilities, m.enabled,
-               (select count(*) from deployments d where d.model_id = m.id) as deployments
-        from virtual_models m
-        order by m.id
-        "#,
-    )
-    .fetch_all(&app.pool)
-    .await
-    .map_err(oops)?;
-    let mut models = Vec::with_capacity(rows.len());
-    for row in rows {
-        let capabilities: Capabilities = row
-            .try_get::<serde_json::Value, _>("capabilities")
-            .ok()
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default();
-        models.push(ModelRow {
-            id: row.try_get("id").map_err(oops)?,
-            name: row.try_get("name").map_err(oops)?,
-            context_length: row.try_get("context_length").map_err(oops)?,
-            capabilities,
-            enabled: row.try_get("enabled").map_err(oops)?,
-            deployments: row.try_get("deployments").map_err(oops)?,
-        });
+    require_admin(cx, &app.store).await?;
+    let provider_records = app.store.list_providers().await.map_err(oops)?;
+    let mut provider_names = std::collections::HashMap::new();
+    for provider in &provider_records {
+        provider_names.insert(provider.id, provider.name.clone());
     }
-
-    let rows = sqlx::query(
-        r#"
-        select d.model_id, p.name as provider, d.upstream_model, d.priority, d.weight, d.enabled
-        from deployments d
-        join providers p on p.id = d.provider_id
-        order by d.model_id, d.priority, d.weight desc
-        "#,
-    )
-    .fetch_all(&app.pool)
-    .await
-    .map_err(oops)?;
-    let mut deployments = Vec::with_capacity(rows.len());
-    for row in rows {
+    let deployment_records = app.store.list_deployments().await.map_err(oops)?;
+    let mut deployment_counts: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::new();
+    let mut deployments = Vec::with_capacity(deployment_records.len());
+    for deployment in deployment_records {
+        *deployment_counts
+            .entry(deployment.model_id.clone())
+            .or_insert(0) += 1;
         deployments.push(DeploymentRow {
-            model_id: row.try_get("model_id").map_err(oops)?,
-            provider: row.try_get("provider").map_err(oops)?,
-            upstream_model: row.try_get("upstream_model").map_err(oops)?,
-            priority: row.try_get("priority").map_err(oops)?,
-            weight: row.try_get("weight").map_err(oops)?,
-            enabled: row.try_get("enabled").map_err(oops)?,
+            model_id: deployment.model_id.clone(),
+            provider: provider_names
+                .get(&deployment.provider_id)
+                .cloned()
+                .unwrap_or_else(|| "-".to_string()),
+            upstream_model: deployment.upstream_model,
+            priority: deployment.priority,
+            weight: deployment.weight,
+            enabled: deployment.enabled,
         });
     }
-
-    let rows = sqlx::query("select id, name from providers where enabled order by name")
-        .fetch_all(&app.pool)
-        .await
-        .map_err(oops)?;
-    let mut providers = Vec::with_capacity(rows.len());
-    for row in rows {
-        providers.push((
-            row.try_get::<Uuid, _>("id").map_err(oops)?,
-            row.try_get::<String, _>("name").map_err(oops)?,
-        ));
+    let model_records = app.store.list_models().await.map_err(oops)?;
+    let mut models = Vec::with_capacity(model_records.len());
+    for model in model_records {
+        models.push(ModelRow {
+            id: model.id.clone(),
+            name: model.name,
+            context_length: model.context_length,
+            capabilities: serde_json::from_value(model.capabilities).unwrap_or_default(),
+            enabled: model.enabled,
+            deployments: *deployment_counts.get(&model.id).unwrap_or(&0),
+        });
     }
+    let mut providers: Vec<(Uuid, String)> = provider_records
+        .into_iter()
+        .filter(|provider| provider.enabled)
+        .map(|provider| (provider.id, provider.name))
+        .collect();
+    providers.sort_by(|left, right| left.1.cmp(&right.1));
 
     let model_choices = models
         .iter()
@@ -349,7 +329,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
 #[route(POST "/models")]
 pub async fn create_model(cx: &Cx, Form(form): Form<ModelForm>) -> Result<()> {
     let app = context::<WebApp>(cx);
-    let user = require_admin(cx, &app.pool).await?;
+    let user = require_admin(cx, &app.store).await?;
     let id = form.id.trim();
     if id.is_empty() || form.name.trim().is_empty() {
         return Err(page_error("model id and name are required"));
@@ -366,24 +346,26 @@ pub async fn create_model(cx: &Cx, Form(form): Form<ModelForm>) -> Result<()> {
         &form.json_mode,
         &form.reasoning,
     );
-    sqlx::query(
-        r#"
-        insert into virtual_models (id, name, context_length, capabilities, policy)
-        values ($1, $2, $3, $4, '{}'::jsonb)
-        "#,
-    )
-    .bind(id)
-    .bind(form.name.trim())
-    .bind(
-        form.context_length
-            .filter(|value| *value > 0)
-            .map(|value| value as i32),
-    )
-    .bind(serde_json::to_value(capabilities).unwrap_or_default())
-    .execute(&app.pool)
-    .await
-    .map_err(oops)?;
-    audit(&app.pool, Some(user.user_id), "model.created", Some(id)).await;
+    app.store
+        .insert_model(&crate::store::ModelRecord {
+            id: id.to_string(),
+            name: form.name.trim().to_string(),
+            description: None,
+            context_length: form
+                .context_length
+                .filter(|value| *value > 0)
+                .map(|value| value as i32),
+            max_completion_tokens: None,
+            pricing: None,
+            capabilities: serde_json::to_value(capabilities).unwrap_or_default(),
+            supported_parameters: Vec::new(),
+            policy: serde_json::json!({}),
+            enabled: true,
+            created_at: time::OffsetDateTime::now_utc(),
+        })
+        .await
+        .map_err(oops)?;
+    audit(&app.store, Some(user.user_id), "model.created", Some(id)).await;
     app.reload().await;
     Err(redirect("/models").into())
 }
@@ -391,7 +373,7 @@ pub async fn create_model(cx: &Cx, Form(form): Form<ModelForm>) -> Result<()> {
 #[route(POST "/models/deployments")]
 pub async fn create_deployment(cx: &Cx, Form(form): Form<DeploymentForm>) -> Result<()> {
     let app = context::<WebApp>(cx);
-    let user = require_admin(cx, &app.pool).await?;
+    let user = require_admin(cx, &app.store).await?;
     if form.upstream_model.trim().is_empty() {
         return Err(page_error("upstream model is required"));
     }
@@ -407,24 +389,24 @@ pub async fn create_deployment(cx: &Cx, Form(form): Form<DeploymentForm>) -> Res
         &form.json_mode,
         &form.reasoning,
     );
-    sqlx::query(
-        r#"
-        insert into deployments (id, model_id, provider_id, upstream_model, priority, weight, capabilities)
-        values ($1, $2, $3, $4, $5, $6, $7)
-        "#,
-    )
-    .bind(Uuid::now_v7())
-    .bind(&form.model_id)
-    .bind(form.provider_id)
-    .bind(form.upstream_model.trim())
-    .bind(form.priority.unwrap_or(0) as i32)
-    .bind(form.weight.unwrap_or(1).max(1) as i32)
-    .bind(serde_json::to_value(capabilities).unwrap_or_default())
-    .execute(&app.pool)
-    .await
-    .map_err(oops)?;
+    app.store
+        .insert_deployment(&crate::store::DeploymentRecord {
+            id: Uuid::now_v7(),
+            model_id: form.model_id.clone(),
+            provider_id: form.provider_id,
+            upstream_model: form.upstream_model.trim().to_string(),
+            weight: form.weight.unwrap_or(1).max(1) as i32,
+            priority: form.priority.unwrap_or(0) as i32,
+            capabilities: serde_json::to_value(capabilities).unwrap_or_default(),
+            pricing: None,
+            timeout_ms: None,
+            enabled: true,
+            created_at: time::OffsetDateTime::now_utc(),
+        })
+        .await
+        .map_err(oops)?;
     audit(
-        &app.pool,
+        &app.store,
         Some(user.user_id),
         "deployment.created",
         Some(&form.model_id),

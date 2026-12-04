@@ -1,7 +1,6 @@
 //! Async batch job list and output download.
 
 use serde::Deserialize;
-use sqlx::Row;
 use topcoat::Result;
 use topcoat::context::{Cx, context};
 use topcoat::router::content::Form;
@@ -37,32 +36,23 @@ pub struct CancelForm {
 #[page]
 async fn page(cx: &Cx) -> Result<impl View> {
     let app = context::<WebApp>(cx);
-    let user = require(cx, &app.pool).await?;
-    let rows = sqlx::query(
-        r#"
-        select id, endpoint, status, request_counts, created_at, output_file_id
-        from batch_jobs
-        where user_id = $1
-        order by created_at desc
-        limit 100
-        "#,
-    )
-    .bind(user.user_id)
-    .fetch_all(&app.pool)
-    .await
-    .map_err(oops)?;
+    let user = require(cx, &app.store).await?;
+    let rows = app
+        .store
+        .list_batch_jobs(user.user_id)
+        .await
+        .map_err(oops)?;
     let mut batches = Vec::with_capacity(rows.len());
-    for row in rows {
-        let counts: serde_json::Value = row.try_get("request_counts").map_err(oops)?;
+    for job in rows {
         batches.push(BatchRow {
-            id: row.try_get("id").map_err(oops)?,
-            endpoint: row.try_get("endpoint").map_err(oops)?,
-            status: row.try_get("status").map_err(oops)?,
-            total: counts["total"].as_i64().unwrap_or(0),
-            completed: counts["completed"].as_i64().unwrap_or(0),
-            failed: counts["failed"].as_i64().unwrap_or(0),
-            created_at: row.try_get("created_at").map_err(oops)?,
-            output_file_id: row.try_get("output_file_id").map_err(oops)?,
+            id: job.id,
+            endpoint: job.endpoint,
+            status: job.status,
+            total: job.request_counts["total"].as_i64().unwrap_or(0),
+            completed: job.request_counts["completed"].as_i64().unwrap_or(0),
+            failed: job.request_counts["failed"].as_i64().unwrap_or(0),
+            created_at: job.created_at,
+            output_file_id: job.output_file_id,
         });
     }
 
@@ -124,21 +114,22 @@ async fn page(cx: &Cx) -> Result<impl View> {
 #[route(GET "/batches/output")]
 pub async fn download(cx: &Cx) -> Result<Response> {
     let app = context::<WebApp>(cx);
-    let user = require(cx, &app.pool).await?;
+    let user = require(cx, &app.store).await?;
     let query = query_params::<OutputQuery>(cx)?;
-    let content: Option<Vec<u8>> = sqlx::query_scalar(
-        r#"
-        select f.content
-        from batch_jobs j
-        join batch_files f on f.id = j.output_file_id
-        where j.id = $1 and j.user_id = $2
-        "#,
-    )
-    .bind(query.id)
-    .bind(user.user_id)
-    .fetch_optional(&app.pool)
-    .await
-    .map_err(oops)?;
+    let job = app
+        .store
+        .get_batch_job(user.user_id, query.id)
+        .await
+        .map_err(oops)?
+        .ok_or_else(topcoat::router::error::not_found)?;
+    let Some(output_file_id) = job.output_file_id else {
+        return Err(topcoat::router::error::not_found().into());
+    };
+    let content = app
+        .store
+        .batch_file_content(user.user_id, output_file_id)
+        .await
+        .map_err(oops)?;
     let Some(content) = content else {
         return Err(topcoat::router::error::not_found().into());
     };
@@ -153,17 +144,13 @@ pub async fn download(cx: &Cx) -> Result<Response> {
 #[route(POST "/batches/cancel")]
 pub async fn cancel(cx: &Cx, Form(form): Form<CancelForm>) -> Result<()> {
     let app = context::<WebApp>(cx);
-    let user = require(cx, &app.pool).await?;
-    sqlx::query(
-        "update batch_jobs set cancel_requested = true, status = 'cancelling' where id = $1 and user_id = $2 and status in ('in_progress', 'finalizing')",
-    )
-    .bind(form.id)
-    .bind(user.user_id)
-    .execute(&app.pool)
-    .await
-    .map_err(oops)?;
+    let user = require(cx, &app.store).await?;
+    app.store
+        .cancel_batch_job(user.user_id, form.id)
+        .await
+        .map_err(oops)?;
     audit(
-        &app.pool,
+        &app.store,
         Some(user.user_id),
         "batch.cancelled",
         Some(&form.id.to_string()),

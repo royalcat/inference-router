@@ -25,6 +25,7 @@ pub struct OidcConfig {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub database_url: String,
+    pub db_backend: Option<String>,
     pub bind: SocketAddr,
     pub master_key: [u8; 32],
     pub admin_emails: Vec<String>,
@@ -36,6 +37,10 @@ impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
         dotenvy::dotenv().ok();
         let database_url = required("DATABASE_URL")?;
+        let db_backend = std::env::var("INFERENCE_DB_BACKEND")
+            .ok()
+            .map(|value| value.trim().to_ascii_lowercase())
+            .filter(|value| !value.is_empty());
         let bind = std::env::var("INFERENCE_BIND")
             .unwrap_or_else(|_| "127.0.0.1:8080".to_string())
             .parse()
@@ -87,6 +92,7 @@ impl Config {
         };
         Ok(Self {
             database_url,
+            db_backend,
             bind,
             master_key,
             admin_emails,

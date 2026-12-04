@@ -1,4 +1,5 @@
 use std::str::FromStr;
+use std::sync::Arc;
 
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
@@ -6,6 +7,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use inference_server::app::build_api;
 use inference_server::crypto::MasterKey;
+use inference_server::store::postgres::PostgresStore;
 use inference_server::tokens::TokenStore;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -35,7 +37,7 @@ async fn test_pool() -> PgPool {
         .connect_with(options)
         .await
         .expect("connect test schema");
-    sqlx::migrate!("./migrations")
+    sqlx::migrate!("./migrations/postgres")
         .run(&pool)
         .await
         .expect("run migrations");
@@ -137,7 +139,7 @@ async fn seed() -> Seed {
     .await
     .unwrap();
 
-    let created = TokenStore::new(pool.clone())
+    let created = TokenStore::new(Arc::new(PostgresStore::new(pool.clone())))
         .create(
             user_id,
             "test",
@@ -159,7 +161,10 @@ async fn seed() -> Seed {
 async fn end_to_end_chat_authenticates_routes_and_logs_usage() {
     let Seed { pool, token } = seed().await;
     let master_key = MasterKey::new([7u8; 32]);
-    let (app, _engine, _inference) = build_api(pool.clone(), &master_key).await.unwrap();
+    let (app, _engine, _inference) =
+        build_api(Arc::new(PostgresStore::new(pool.clone())), &master_key)
+            .await
+            .unwrap();
 
     let models = app
         .clone()
@@ -221,7 +226,10 @@ async fn end_to_end_chat_authenticates_routes_and_logs_usage() {
 async fn embeddings_are_proxied_and_logged() {
     let Seed { pool, token } = seed().await;
     let master_key = MasterKey::new([7u8; 32]);
-    let (app, _engine, _inference) = build_api(pool.clone(), &master_key).await.unwrap();
+    let (app, _engine, _inference) =
+        build_api(Arc::new(PostgresStore::new(pool.clone())), &master_key)
+            .await
+            .unwrap();
 
     let response = app
         .oneshot(
@@ -252,7 +260,10 @@ async fn embeddings_are_proxied_and_logged() {
 async fn missing_token_is_401() {
     let Seed { pool, .. } = seed().await;
     let master_key = MasterKey::new([7u8; 32]);
-    let (app, _engine, _inference) = build_api(pool, &master_key).await.unwrap();
+    let (app, _engine, _inference) =
+        build_api(Arc::new(PostgresStore::new(pool.clone())), &master_key)
+            .await
+            .unwrap();
     let response = app
         .oneshot(
             Request::builder()
@@ -269,8 +280,11 @@ async fn missing_token_is_401() {
 async fn batch_job_runs_to_completion_and_writes_output() {
     let Seed { pool, token } = seed().await;
     let master_key = MasterKey::new([7u8; 32]);
-    let (app, _engine, inference) = build_api(pool.clone(), &master_key).await.unwrap();
-    inference_server::batch::spawn_worker(pool.clone(), inference);
+    let (app, _engine, inference) =
+        build_api(Arc::new(PostgresStore::new(pool.clone())), &master_key)
+            .await
+            .unwrap();
+    inference_server::batch::spawn_worker(Arc::new(PostgresStore::new(pool.clone())), inference);
 
     let jsonl = concat!(
         "{\"custom_id\":\"one\",\"method\":\"POST\",\"url\":\"/v1/chat/completions\",\"body\":{\"model\":\"test-model\",\"messages\":[{\"role\":\"user\",\"content\":\"ping\"}]}}\n",
@@ -380,12 +394,15 @@ async fn batch_job_runs_to_completion_and_writes_output() {
 async fn body_logging_is_opt_in_per_token() {
     let Seed { pool, token: _ } = seed().await;
     let master_key = MasterKey::new([7u8; 32]);
-    let (app, _engine, _inference) = build_api(pool.clone(), &master_key).await.unwrap();
+    let (app, _engine, _inference) =
+        build_api(Arc::new(PostgresStore::new(pool.clone())), &master_key)
+            .await
+            .unwrap();
     let user_id: Uuid = sqlx::query_scalar("select id from users limit 1")
         .fetch_one(&pool)
         .await
         .unwrap();
-    let token = TokenStore::new(pool.clone())
+    let token = TokenStore::new(Arc::new(PostgresStore::new(pool.clone())))
         .create(
             user_id,
             "bodies",

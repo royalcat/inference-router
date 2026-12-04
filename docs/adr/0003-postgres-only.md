@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted.
+Superseded by [ADR 0006](0006-turso-backend.md). Kept as historical context.
 
 ## Decision
 

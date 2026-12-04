@@ -34,5 +34,21 @@ services:
       postgres:
         condition: service_healthy
 
+  server-turso:
+    profiles: ["turso"]
+    build: .
+    environment:
+      DATABASE_URL: turso:/data/router.db
+      INFERENCE_BIND: 0.0.0.0:8080
+      INFERENCE_PUBLIC_URL: ${INFERENCE_PUBLIC_URL:-http://localhost:18081}
+      INFERENCE_MASTER_KEY: ${INFERENCE_MASTER_KEY:-}
+      INFERENCE_ADMIN_EMAILS: ${INFERENCE_ADMIN_EMAILS:-}
+      RUST_LOG: ${RUST_LOG:-info,sqlx=warn}
+    ports:
+      - "18081:8080"
+    volumes:
+      - turso_data:/data
+
 volumes:
   pgdata:
+  turso_data:

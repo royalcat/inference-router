@@ -3,7 +3,6 @@
 use std::collections::HashMap;
 
 use serde::Deserialize;
-use sqlx::Row;
 use time::OffsetDateTime;
 use topcoat::Result;
 use topcoat::context::{Cx, context};
@@ -48,7 +47,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
 #[route(POST "/tokens")]
 pub async fn create(cx: &Cx, Form(form): Form<CreateTokenForm>) -> Result<Html<String>> {
     let app = context::<WebApp>(cx);
-    let user = require(cx, &app.pool).await?;
+    let user = require(cx, &app.store).await?;
     let name = form.name.trim();
     if name.is_empty() {
         return render_html(
@@ -75,7 +74,7 @@ pub async fn create(cx: &Cx, Form(form): Form<CreateTokenForm>) -> Result<Html<S
         .expires_days
         .filter(|days| *days > 0)
         .map(|days| OffsetDateTime::now_utc() + time::Duration::days(days));
-    let created = match TokenStore::new(app.pool.clone())
+    let created = match TokenStore::new(app.store.clone())
         .create(
             user.user_id,
             name,
@@ -93,7 +92,7 @@ pub async fn create(cx: &Cx, Form(form): Form<CreateTokenForm>) -> Result<Html<S
         }
     };
     audit(
-        &app.pool,
+        &app.store,
         Some(user.user_id),
         "token.created",
         Some(&created.record.name),
@@ -105,13 +104,13 @@ pub async fn create(cx: &Cx, Form(form): Form<CreateTokenForm>) -> Result<Html<S
 #[route(POST "/tokens/revoke")]
 pub async fn revoke(cx: &Cx, Form(form): Form<RevokeTokenForm>) -> Result<()> {
     let app = context::<WebApp>(cx);
-    let user = require(cx, &app.pool).await?;
-    TokenStore::new(app.pool.clone())
+    let user = require(cx, &app.store).await?;
+    TokenStore::new(app.store.clone())
         .revoke(user.user_id, form.id)
         .await
         .map_err(|error| topcoat::Error::msg(error.message))?;
     audit(
-        &app.pool,
+        &app.store,
         Some(user.user_id),
         "token.revoked",
         Some(&form.id.to_string()),
@@ -122,36 +121,15 @@ pub async fn revoke(cx: &Cx, Form(form): Form<RevokeTokenForm>) -> Result<()> {
 
 async fn render(cx: &Cx, created: Option<String>, error: Option<String>) -> Result<impl View> {
     let app = context::<WebApp>(cx);
-    let user = require(cx, &app.pool).await?;
-    let tokens = TokenStore::new(app.pool.clone())
+    let user = require(cx, &app.store).await?;
+    let tokens = TokenStore::new(app.store.clone())
         .list(user.user_id)
         .await
         .map_err(oops)?;
-    let stats_rows = sqlx::query(
-        r#"
-        select token_id,
-               coalesce(sum(requests), 0)::bigint as requests,
-               coalesce(sum(prompt_tokens + completion_tokens), 0)::bigint as tokens,
-               coalesce(sum(cost), 0)::float8 as cost
-        from usage_buckets
-        where user_id = $1
-        group by token_id
-        "#,
-    )
-    .bind(user.user_id)
-    .fetch_all(&app.pool)
-    .await
-    .map_err(oops)?;
+    let stats_rows = app.store.token_usage(user.user_id).await.map_err(oops)?;
     let mut stats: HashMap<uuid::Uuid, (i64, i64, f64)> = HashMap::new();
     for row in stats_rows {
-        stats.insert(
-            row.try_get("token_id").map_err(oops)?,
-            (
-                row.try_get("requests").map_err(oops)?,
-                row.try_get("tokens").map_err(oops)?,
-                row.try_get("cost").map_err(oops)?,
-            ),
-        );
+        stats.insert(row.token_id, (row.requests, row.tokens, row.cost));
     }
     let tokens: Vec<TokenRow> = tokens
         .into_iter()

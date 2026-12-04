@@ -19,7 +19,7 @@ shaped after OpenRouter.
 ## Architecture
 
 ```text
-inference-server  (Topcoat UI, Postgres, OIDC, tokens, logs/stats, batch worker)
+inference-server  (Topcoat UI, Postgres/Turso, OIDC, tokens, logs/stats, batch worker)
         |
         v
 inference-router  (catalog, deployments, provider clients, fallback policy)
@@ -41,13 +41,18 @@ there is one listener and one auth boundary.
 - OpenAI-compatible `GET /v1/models`, `POST /v1/chat/completions` (stream and
   non-stream), `POST /v1/embeddings`.
 - Anthropic `POST /v1/messages` (stream and non-stream).
+- Native Ollama `GET /api/version`, `/api/tags`, `POST /api/show`, `/api/chat`,
+  `/api/generate`, `/api/embed`, `/api/embeddings` (NDJSON streaming).
 - SystemOne `POST /v1/systemone`.
 - OpenRouter-style `/api/v1/*` aliases and rich model cards.
 - Image and video content parts; capabilities gate vision/video deployments.
 - Async batch jobs: `POST /v1/files`, `POST /v1/batches`, status, cancel and
   output download.
-- Postgres-backed control plane: users, OIDC sessions, API tokens, providers,
-  virtual models, deployments, request logs, hourly usage buckets, audit log.
+- Postgres or in-process Turso control plane: users, OIDC sessions, API tokens,
+  providers, virtual models, deployments, request logs, hourly usage buckets,
+  audit log.
+- Ollama upstream provider kind with native `/api/chat`, `/api/embed` and
+  `/api/tags` discovery.
 - Per-token logging modes: `off`, `metadata`, `bodies` (data URLs and long
   strings are redacted).
 - Per-token requests/tokens/cost columns in the UI.
@@ -55,7 +60,8 @@ there is one listener and one auth boundary.
   settings, login and bootstrap.
 - OIDC authorization code + PKCE; one-time CLI bootstrap for the first admin.
 - Router policy: capability filtering, priority order, fallback on retryable
-  upstream errors, timeout and per-deployment OpenAI-compatible SSE parsing.
+  upstream errors, timeout and per-deployment OpenAI-compatible SSE + native
+  Ollama NDJSON parsing.
 
 ## Quick start
 
@@ -150,7 +156,11 @@ owns inference.
 
 See `.env.example`. Important variables:
 
-- `DATABASE_URL` — required. Postgres only.
+- `DATABASE_URL` — required. `postgres://...` selects Postgres;
+  `turso:./data/router.db` or `file:./data/router.db` selects the in-process
+  Turso engine.
+- `INFERENCE_DB_BACKEND` — optional `postgres` or `turso` override when the URL
+  is ambiguous.
 - `INFERENCE_BIND` — listen address (default `127.0.0.1:8080`).
 - `INFERENCE_MASTER_KEY` — base64 32-byte key for provider credentials.
 - `INFERENCE_PUBLIC_URL` — base URL used by bootstrap links.
@@ -164,6 +174,23 @@ topcoat asset bundle --package inference-server
 ```
 
 The Docker image does this in the builder stage.
+
+## Turso
+
+Turso runs in-process against a local file. No server or auth token is needed:
+
+```sh
+DATABASE_URL=turso:./data/router.db \
+INFERENCE_MASTER_KEY=... \
+cargo run -p inference-server
+```
+
+The same `Store` contract backs both Postgres and Turso. Postgres remains the
+recommended multi-instance backend; Turso is the single-appliance option.
+
+The in-process engine takes an exclusive file lock. Run the bootstrap command
+before starting the Turso server (or stop the server first); it cannot open the
+same file from a second process while the server is running.
 
 ## Development
 
@@ -183,11 +210,18 @@ Postgres-backed tests use the schema `DATABASE_URL`; the defaults match
 ## Limitations
 
 - No OpenAI Responses API, audio generation or image generation routes yet.
-- No native Ollama `/api/*` adapter yet; Ollama can be used through its
-  OpenAI-compatible `/v1` endpoint.
+- Ollama tool calls have no native IDs; canonical IDs are synthesized and
+  multi-turn tool loops are best-effort. Management endpoints (`pull`, `create`,
+  `delete`) are not implemented.
+- Turso is the pre-release `turso` 0.9 in-process engine, pinned exactly. Turso
+  cloud sync is not included.
 - Batch workers are at-least-once per claimed item with bounded retries; a
   worker crash while an item is `running` needs a future lease/reaper.
 - Request bodies are logged only for non-streaming responses plus streamed text;
   tool-call and reasoning deltas are not reconstructed in body logs.
 - A public management JSON API is not part of this scope. The UI calls the same
   service/repository layer a future API would use.
+
+## License
+
+MIT. See `LICENSE`.

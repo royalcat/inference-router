@@ -1,7 +1,6 @@
 //! Upstream provider management.
 
 use serde::Deserialize;
-use sqlx::Row;
 use topcoat::Result;
 use topcoat::context::{Cx, context};
 use topcoat::router::content::Form;
@@ -11,6 +10,7 @@ use topcoat::view::{View, view};
 use uuid::Uuid;
 
 use crate::sessions::{oops, require_admin};
+use crate::store::ProviderRecord;
 use crate::ui::datetime;
 use crate::ui::{WebApp, audit, page_error};
 
@@ -45,30 +45,19 @@ struct ProviderRow {
 #[page]
 async fn page(cx: &Cx) -> Result<impl View> {
     let app = context::<WebApp>(cx);
-    require_admin(cx, &app.pool).await?;
-    let rows = sqlx::query(
-        r#"
-        select id, name, kind, base_url, enabled,
-               (api_key_ciphertext is not null) as has_key, created_at
-        from providers
-        order by name
-        "#,
-    )
-    .fetch_all(&app.pool)
-    .await
-    .map_err(oops)?;
+    require_admin(cx, &app.store).await?;
+    let rows = app.store.list_providers().await.map_err(oops)?;
     let mut providers = Vec::with_capacity(rows.len());
-    for row in rows {
-        let enabled: bool = row.try_get("enabled").map_err(oops)?;
+    for provider in rows {
         providers.push(ProviderRow {
-            id: row.try_get("id").map_err(oops)?,
-            name: row.try_get("name").map_err(oops)?,
-            kind: row.try_get("kind").map_err(oops)?,
-            base_url: row.try_get("base_url").map_err(oops)?,
-            enabled,
-            has_key: row.try_get("has_key").map_err(oops)?,
-            created_at: row.try_get("created_at").map_err(oops)?,
-            next_state: if enabled { "false" } else { "true" },
+            id: provider.id,
+            name: provider.name,
+            kind: provider.kind,
+            base_url: provider.base_url,
+            enabled: provider.enabled,
+            has_key: provider.api_key_ciphertext.is_some(),
+            created_at: provider.created_at,
+            next_state: if provider.enabled { "false" } else { "true" },
         });
     }
 
@@ -90,6 +79,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             <option value="openai">"OpenAI-compatible"</option>
                             <option value="anthropic">"Anthropic"</option>
                             <option value="systemone">"SystemOne"</option>
+                            <option value="ollama">"Ollama (native)"</option>
                         </select>
                     </div>
                     <div class="sm:col-span-2">
@@ -166,7 +156,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
 #[route(POST "/providers")]
 pub async fn create(cx: &Cx, Form(form): Form<ProviderForm>) -> Result<()> {
     let app = context::<WebApp>(cx);
-    let user = require_admin(cx, &app.pool).await?;
+    let user = require_admin(cx, &app.store).await?;
     let name = form.name.trim();
     if name.is_empty() || form.base_url.trim().is_empty() {
         return Err(page_error("name and base URL are required"));
@@ -175,6 +165,7 @@ pub async fn create(cx: &Cx, Form(form): Form<ProviderForm>) -> Result<()> {
         "openai" => "openai",
         "anthropic" => "anthropic",
         "systemone" => "systemone",
+        "ollama" => "ollama",
         _ => return Err(page_error("unknown provider kind")),
     };
     let api_key = form
@@ -185,27 +176,25 @@ pub async fn create(cx: &Cx, Form(form): Form<ProviderForm>) -> Result<()> {
         .map(|key| app.master_key.encrypt(key.as_bytes()))
         .transpose()
         .map_err(|error| page_error(&error.to_string()))?;
-    sqlx::query(
-        r#"
-        insert into providers (id, name, kind, base_url, api_key_ciphertext, timeout_ms)
-        values ($1, $2, $3, $4, $5, $6)
-        "#,
-    )
-    .bind(Uuid::now_v7())
-    .bind(name)
-    .bind(kind)
-    .bind(form.base_url.trim())
-    .bind(api_key)
-    .bind(
-        form.timeout_ms
-            .filter(|value| *value > 0)
-            .map(|value| value as i32),
-    )
-    .execute(&app.pool)
-    .await
-    .map_err(oops)?;
+    app.store
+        .insert_provider(&ProviderRecord {
+            id: Uuid::now_v7(),
+            name: name.to_string(),
+            kind: kind.to_string(),
+            base_url: form.base_url.trim().to_string(),
+            api_key_ciphertext: api_key,
+            headers: serde_json::json!({}),
+            timeout_ms: form
+                .timeout_ms
+                .filter(|value| *value > 0)
+                .map(|value| value as i32),
+            enabled: true,
+            created_at: time::OffsetDateTime::now_utc(),
+        })
+        .await
+        .map_err(oops)?;
     audit(
-        &app.pool,
+        &app.store,
         Some(user.user_id),
         "provider.created",
         Some(name),
@@ -218,16 +207,14 @@ pub async fn create(cx: &Cx, Form(form): Form<ProviderForm>) -> Result<()> {
 #[route(POST "/providers/toggle")]
 pub async fn toggle(cx: &Cx, Form(form): Form<ToggleForm>) -> Result<()> {
     let app = context::<WebApp>(cx);
-    let user = require_admin(cx, &app.pool).await?;
+    let user = require_admin(cx, &app.store).await?;
     let enabled = form.enabled == "true";
-    sqlx::query("update providers set enabled = $2, updated_at = now() where id = $1")
-        .bind(form.id)
-        .bind(enabled)
-        .execute(&app.pool)
+    app.store
+        .set_provider_enabled(form.id, enabled)
         .await
         .map_err(oops)?;
     audit(
-        &app.pool,
+        &app.store,
         Some(user.user_id),
         if enabled {
             "provider.enabled"

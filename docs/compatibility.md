@@ -21,7 +21,9 @@ Messages is a first-class adapter. Management is UI-only in this scope.
 | Tools | Chat/messages | Done | Request/response mapping; streaming tool calls basic |
 | OpenAI Responses | `/v1/responses` | Not implemented | Future |
 | OpenAI audio/images | — | Not implemented | Out of scope |
-| Native Ollama | `/api/*` | Not implemented | Use Ollama's OpenAI-compatible `/v1` |
+| Native Ollama server | `/api/version`, `/api/tags`, `/api/show`, `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings` | Done | NDJSON streaming; same API-token auth |
+| Ollama upstream provider | `ProviderKind::Ollama` | Done | `/api/chat`, `/api/embed`, `/api/tags`; images base64 only |
+| Ollama management | `pull`, `create`, `delete`, `push`, `blobs` | Not implemented | 501 by design |
 | Management API | — | Not exposed | Topcoat UI only |
 | OpenRouter credits/key | — | Not exposed | Management UI only |
 | OpenRouter generation | `/api/v1/generation` | Not implemented | Future |
@@ -33,6 +35,8 @@ Messages is a first-class adapter. Management is UI-only in this scope.
 - Anthropic `stop_sequence` is not carried in the canonical response.
 - Tool-call streaming is sequential; interleaved indices are not reopened.
 - The server does not implement OpenAI Batch file expiry or object storage; files
-  live in Postgres with a 64 MB cap.
+  live in the selected database. Postgres cap is 64 MB; Turso is lower in
+  practice because of remote/row limits.
+- Turso is the pre-release in-process engine, not Turso Cloud sync.
 - Batch workers are at-least-once with bounded retries; there is no item lease
   reaper yet.

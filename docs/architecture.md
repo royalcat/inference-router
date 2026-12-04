@@ -11,7 +11,7 @@
 
 ### `inference-api`
 
-Canonical contract:
+Canonical contract, including the native Ollama wire dialect:
 
 - `ChatRequest` / `ChatResponse` / `ChatEvent`
 - `EmbeddingRequest` / `EmbeddingResponse`
@@ -35,7 +35,8 @@ behave identically.
 
 The first HTTP adapter. It owns:
 
-- route registration for OpenAI, Anthropic Messages, SystemOne and batch files
+- route registration for OpenAI, Anthropic Messages, SystemOne, native Ollama
+  and batch files
 - multipart file upload
 - body limits
 - `Authenticator` and `ApiObserver` hooks
@@ -54,13 +55,14 @@ Implements `Engine` over deployments:
 - priority / weighted / round-robin policy
 - fallback and retry on retryable upstream errors
 - OpenAI-compatible upstream client with SSE parsing
+- native Ollama upstream client with NDJSON parsing
 - room for Anthropic and SystemOne clients
 
 ### `inference-server`
 
 The application:
 
-- Postgres schema and repositories
+- Postgres and in-process Turso repositories behind `Store`
 - OIDC login and server-side sessions
 - optional one-time bootstrap links for the first admin
 - per-user API tokens, scopes and model allowlists
@@ -97,7 +99,8 @@ inference path.
 
 ## Storage
 
-Postgres is the only database. Tables:
+Postgres is the recommended production backend; the in-process Turso engine is
+the local/single-appliance backend. Both implement `Store`. Tables:
 
 - `users`, `sessions`, `oidc_links`, `oidc_states`, `bootstrap_tokens`
 - `api_tokens`
@@ -110,13 +113,19 @@ Provider API keys are encrypted with a master key from the environment. API
 tokens are stored as SHA-256 hashes; only a prefix is kept for display. Bootstrap
 tokens are single-use and expire after 30 minutes.
 
+Turso uses integer second timestamps, TEXT JSON, BLOB payloads and
+`BEGIN IMMEDIATE` for the batch claim. Postgres uses `FOR UPDATE SKIP LOCKED`.
+Batch files are BLOBs; the Turso cap is lower than the Postgres cap until an
+object store is added.
+
 ## Batch execution
 
 OpenAI-compatible file batches are the primary contract:
 
 1. `POST /v1/files` stores a JSONL file in Postgres (`bytea`, 64 MB cap).
 2. `POST /v1/batches` validates and enqueues items.
-3. Workers claim items with `FOR UPDATE SKIP LOCKED`.
+3. Workers claim items with `FOR UPDATE SKIP LOCKED` on Postgres or
+   `BEGIN IMMEDIATE` on Turso.
 4. Each item executes through `InferenceService` with the submitting token's
    context and logging policy.
 5. Results are materialized as an output JSONL file and exposed as a batch file.
@@ -150,5 +159,9 @@ discovered by `module_router!()`; they are registered in `ui::router_with_assets
 - No worker lease/reaper; a crash while an item is `running` needs manual repair.
 - Anthropic provider client is not wired on the routing side; hosting the
   Anthropic wire format is complete.
-- No OpenAI Responses API or native Ollama `/api/*`.
+- Turso is the pre-release `turso` 0.9 in-process engine, pinned exactly; cloud
+  sync is not included.
+- Ollama tool calls have no native IDs; canonical IDs are synthesized.
+  Ollama management endpoints return 501.
+- No OpenAI Responses API.
 - Management JSON API is not exposed; the UI is the management surface.

@@ -12,7 +12,8 @@ Guidance for future agents working in this repository.
   `inference-api-axum -> inference-api`.
 - The server is a pure HTTP gateway. Do not link model runtimes (Burn, NPU,
   llama.cpp, etc.) into `inference-server`.
-- Postgres is the only database. There is no SQLite fallback.
+- Postgres and the in-process Turso engine are the two supported backends.
+  There is no SQLite fallback. All persistence goes through `server/src/store/`.
 - Management is UI-first. Do not add public management JSON APIs unless the
   task explicitly asks for them.
 - OpenRouter is the reference for the inference wire surface only.
@@ -25,8 +26,9 @@ Guidance for future agents working in this repository.
 crates/inference-api/        canonical types, Engine, dialects, service, batch
 crates/inference-api-axum/   axum Router builder and HTTP encoding
 crates/inference-router/     catalog, provider clients, fallback policy
-crates/inference-server/     Topcoat UI, Postgres, OIDC, tokens, logs/stats, batch
-crates/inference-server/migrations/
+crates/inference-server/     Topcoat UI, Postgres/Turso, OIDC, tokens, logs/stats, batch
+crates/inference-server/src/store/  Store contract + Postgres/Turso backends
+crates/inference-server/migrations/ postgres/ and turso/
 docs/                        architecture and ADRs
 ```
 
@@ -43,9 +45,13 @@ docs/                        architecture and ADRs
 - `ApiObserver` runs for every request; the server writes request logs and hourly
   usage buckets there. `log_mode` comes from the token and lives in
   `CallContext.attributes`.
-- Batch jobs are Postgres-backed. `inference-server/src/batch.rs` owns the
-  worker, queue claim (`FOR UPDATE SKIP LOCKED`), retries, cancellation and
-  output materialization.
+- Batch jobs live in the selected database. Postgres claims with
+  `FOR UPDATE SKIP LOCKED`; Turso claims with `BEGIN IMMEDIATE`.
+  `inference-server/src/batch.rs` owns retries, cancellation and output
+  materialization.
+- Ollama is a first-class wire surface and upstream provider kind. The server
+  exposes native `/api/*` inference endpoints and the router can target Ollama
+  deployments.
 - The server builds a reloadable routing catalog after provider/model/deployment
   changes; the UI calls `WebApp::reload()`.
 
@@ -71,6 +77,10 @@ make clippy
 make fmt
 ```
 
+Turso backend: `cargo test -p inference-server --test turso` (the test opens a
+temp Turso file). The engine locks the file exclusively; run the
+`admin bootstrap` CLI before starting the server or stop it first.
+
 Postgres tests create throwaway schemas; they need the dev database. Start it
 with `docker compose up -d postgres` on port 55432.
 
@@ -89,6 +99,10 @@ cargo run -p inference-server -- admin bootstrap --email admin@example.com
 - Anthropic provider client (router side) is not wired yet; the Anthropic
   **hosting** dialect is complete. Adding an Anthropic provider currently fails
   catalog reload with an unsupported error.
+- Turso is the pre-release `turso` 0.9 engine, pinned exactly. Local file only;
+  cloud sync is not included.
+- Ollama tool calls have no native IDs; canonical IDs are synthesized. Ollama
+  management endpoints (`pull`, `create`, `delete`) return 501.
 - OIDC discovery/authorization-URL generation has a test; token exchange and ID
   token verification need an integration pass against HomeID or Keycloak.
-- OpenAI Responses API and native Ollama `/api/*` are not implemented.
+- OpenAI Responses API is not implemented.

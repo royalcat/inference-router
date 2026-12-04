@@ -12,6 +12,8 @@ pub enum ProviderKind {
     Anthropic,
     #[serde(rename = "systemone")]
     SystemOne,
+    #[serde(rename = "ollama")]
+    Ollama,
 }
 
 /// Connection settings for one upstream provider.

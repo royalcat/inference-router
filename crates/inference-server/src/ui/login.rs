@@ -27,7 +27,7 @@ pub struct CallbackQuery {
 #[page]
 async fn page(cx: &Cx) -> Result<impl View> {
     let app = context::<WebApp>(cx);
-    if current(cx, &app.pool).await?.is_some() {
+    if current(cx, &app.store).await?.is_some() {
         return Err(redirect("/").into());
     }
     let sso = app.oidc.is_some();
@@ -58,7 +58,7 @@ pub async fn bootstrap_login(cx: &Cx) -> Result<Html<String>> {
         )
         .await;
     };
-    let Some(user_id) = bootstrap::consume(&app.pool, token)
+    let Some(user_id) = bootstrap::consume(&app.store, token)
         .await
         .map_err(crate::sessions::oops)?
     else {
@@ -68,7 +68,7 @@ pub async fn bootstrap_login(cx: &Cx) -> Result<Html<String>> {
         )
         .await;
     };
-    sessions::start(cx, &app.pool, user_id).await?;
+    sessions::start(cx, &app.store, user_id).await?;
     Err(redirect("/").into())
 }
 
@@ -79,7 +79,7 @@ pub async fn oidc_start(cx: &Cx) -> Result<()> {
         return Err(page_error("SSO is not configured"));
     };
     let url = oidc
-        .begin(&app.pool, "/")
+        .begin(&app.store, "/")
         .await
         .map_err(|error| page_error(&error.to_string()))?;
     Err(redirect(url.as_str()).into())
@@ -109,7 +109,7 @@ pub async fn oidc_callback(cx: &Cx) -> Result<Html<String>> {
             .state
             .as_deref()
             .ok_or_else(|| "The identity provider returned no state.".to_string())?;
-        oidc.finish(&app.pool, code, state)
+        oidc.finish(&app.store, code, state)
             .await
             .map_err(|error| error.to_string())
     }
@@ -117,7 +117,7 @@ pub async fn oidc_callback(cx: &Cx) -> Result<Html<String>> {
     let mut target = None;
     let failure = match result {
         Ok((user_id, redirect_to)) => {
-            sessions::start(cx, &app.pool, user_id).await?;
+            sessions::start(cx, &app.store, user_id).await?;
             target = Some(redirect_to);
             None
         }
@@ -144,6 +144,6 @@ pub async fn oidc_callback(cx: &Cx) -> Result<Html<String>> {
 #[route(POST "/logout")]
 pub async fn logout(cx: &Cx) -> Result<()> {
     let app = context::<WebApp>(cx);
-    sessions::stop(cx, &app.pool).await?;
+    sessions::stop(cx, &app.store).await?;
     Err(redirect("/login").into())
 }

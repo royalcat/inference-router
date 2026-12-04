@@ -7,13 +7,13 @@ use jsonwebtoken::{DecodingKey, Validation, decode, decode_header};
 use rand::Rng;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
-use sqlx::Row;
+use time::OffsetDateTime;
 use tokio::sync::OnceCell;
 use url::Url;
 use uuid::Uuid;
 
 use crate::config::OidcConfig;
+use crate::store::{OidcStateRecord, Store, StoreError, UserRecord};
 
 #[derive(Debug, thiserror::Error)]
 pub enum OidcError {
@@ -34,9 +34,7 @@ pub enum OidcError {
     #[error("user is disabled")]
     DisabledUser,
     #[error("database error: {0}")]
-    Database(#[from] sqlx::Error),
-    #[error("row error: {0}")]
-    Row(String),
+    Database(#[from] StoreError),
     #[error("HTTP error: {0}")]
     Http(#[from] reqwest::Error),
     #[error("URL error: {0}")]
@@ -99,21 +97,26 @@ impl OidcClient {
         }
     }
 
-    pub async fn begin(&self, pool: &PgPool, redirect_to: &str) -> Result<String, OidcError> {
+    pub async fn begin(
+        &self,
+        store: &Arc<dyn Store>,
+        redirect_to: &str,
+    ) -> Result<String, OidcError> {
         let discovery = self.discovery().await?;
         let state = random_token(32);
         let nonce = random_token(24);
         let verifier = random_token(32);
         let challenge = pkce_challenge(&verifier);
-        sqlx::query(
-            "insert into oidc_states (state, nonce, pkce_verifier, redirect_to, expires_at) values ($1, $2, $3, $4, now() + interval '10 minutes')",
-        )
-        .bind(&state)
-        .bind(&nonce)
-        .bind(&verifier)
-        .bind(redirect_to)
-        .execute(pool)
-        .await?;
+        store
+            .insert_oidc_state(
+                &state,
+                &OidcStateRecord {
+                    nonce: nonce.clone(),
+                    pkce_verifier: verifier,
+                    redirect_to: redirect_to.to_string(),
+                },
+            )
+            .await?;
 
         let mut url = Url::parse(&discovery.authorization_endpoint)?;
         url.query_pairs_mut()
@@ -130,29 +133,13 @@ impl OidcClient {
 
     pub async fn finish(
         &self,
-        pool: &PgPool,
+        store: &Arc<dyn Store>,
         code: &str,
         state: &str,
     ) -> Result<(Uuid, String), OidcError> {
-        let state_row = sqlx::query(
-            "delete from oidc_states where state = $1 and expires_at > now() returning nonce, pkce_verifier, redirect_to",
-        )
-        .bind(state)
-        .fetch_optional(pool)
-        .await?;
-        let Some(state_row) = state_row else {
+        let Some(state_row) = store.take_oidc_state(state).await? else {
             return Err(OidcError::State);
         };
-        let nonce: String = state_row
-            .try_get("nonce")
-            .map_err(|error| OidcError::Row(error.to_string()))?;
-        let verifier: String = state_row
-            .try_get("pkce_verifier")
-            .map_err(|error| OidcError::Row(error.to_string()))?;
-        let redirect_to: String = state_row
-            .try_get("redirect_to")
-            .map_err(|error| OidcError::Row(error.to_string()))?;
-
         let discovery = self.discovery().await?;
         let response = self
             .inner
@@ -164,7 +151,7 @@ impl OidcClient {
                 ("redirect_uri", &self.inner.settings.redirect_url),
                 ("client_id", &self.inner.settings.client_id),
                 ("client_secret", &self.inner.settings.client_secret),
-                ("code_verifier", &verifier),
+                ("code_verifier", &state_row.pkce_verifier),
             ])
             .send()
             .await?;
@@ -178,7 +165,9 @@ impl OidcClient {
         }
         let token: TokenResponse = response.json().await?;
         let id_token = token.id_token.ok_or(OidcError::MissingIdToken)?;
-        let claims = self.verify_id_token(&discovery, &id_token, &nonce).await?;
+        let claims = self
+            .verify_id_token(&discovery, &id_token, &state_row.nonce)
+            .await?;
         let email = claims
             .email
             .clone()
@@ -190,9 +179,9 @@ impl OidcClient {
             .or_else(|| claims.preferred_username.clone())
             .unwrap_or_else(|| email.clone());
         let user_id = self
-            .upsert_user(pool, &discovery.issuer, &claims, &email, &name)
+            .upsert_user(store, &discovery.issuer, &claims, &email, &name)
             .await?;
-        Ok((user_id, redirect_to))
+        Ok((user_id, state_row.redirect_to))
     }
 
     async fn verify_id_token(
@@ -232,37 +221,22 @@ impl OidcClient {
 
     async fn upsert_user(
         &self,
-        pool: &PgPool,
+        store: &Arc<dyn Store>,
         issuer: &str,
         claims: &IdClaims,
         email: &str,
         name: &str,
     ) -> Result<Uuid, OidcError> {
         let email = email.to_ascii_lowercase();
-        let existing = sqlx::query("select id, disabled from users where email = $1")
-            .bind(&email)
-            .fetch_optional(pool)
-            .await?;
-        let user_id = if let Some(row) = existing {
-            let disabled: bool = row
-                .try_get("disabled")
-                .map_err(|error| OidcError::Row(error.to_string()))?;
-            if disabled {
+        let existing = store.user_by_email(&email).await?;
+        let user_id = if let Some(user) = existing {
+            if user.disabled {
                 return Err(OidcError::DisabledUser);
             }
-            let id: Uuid = row
-                .try_get("id")
-                .map_err(|error| OidcError::Row(error.to_string()))?;
-            sqlx::query("update users set name = $2, last_login_at = now() where id = $1")
-                .bind(id)
-                .bind(name)
-                .execute(pool)
-                .await?;
-            id
+            store.update_user_login(user.id, name).await?;
+            user.id
         } else {
-            let count: i64 = sqlx::query_scalar("select count(*) from users")
-                .fetch_one(pool)
-                .await?;
+            let count = store.user_count().await?;
             let role = if count == 0 || self.inner.admin_emails.iter().any(|admin| admin == &email)
             {
                 "admin"
@@ -270,30 +244,22 @@ impl OidcClient {
                 "user"
             };
             let id = Uuid::now_v7();
-            sqlx::query(
-                "insert into users (id, email, name, role, last_login_at) values ($1, $2, $3, $4, now())",
-            )
-            .bind(id)
-            .bind(&email)
-            .bind(name)
-            .bind(role)
-            .execute(pool)
-            .await?;
+            store
+                .insert_user(&UserRecord {
+                    id,
+                    email: email.clone(),
+                    name: name.to_string(),
+                    role: role.to_string(),
+                    disabled: false,
+                    created_at: OffsetDateTime::now_utc(),
+                    last_login_at: Some(OffsetDateTime::now_utc()),
+                })
+                .await?;
             id
         };
-        sqlx::query(
-            r#"
-            insert into oidc_links (issuer, subject, user_id, email)
-            values ($1, $2, $3, $4)
-            on conflict (issuer, subject) do update set user_id = excluded.user_id, email = excluded.email
-            "#,
-        )
-        .bind(issuer)
-        .bind(&claims.sub)
-        .bind(user_id)
-        .bind(&email)
-        .execute(pool)
-        .await?;
+        store
+            .upsert_oidc_link(issuer, &claims.sub, user_id, &email)
+            .await?;
         Ok(user_id)
     }
 

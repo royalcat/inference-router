@@ -1,82 +1,28 @@
 //! Dashboard: recent activity and usage counters.
 
-use sqlx::Row;
 use topcoat::Result;
 use topcoat::context::{Cx, context};
 use topcoat::router::page;
 use topcoat::view::{View, view};
 
 use crate::sessions::require;
-use crate::ui::{WebApp, datetime, millis};
-
-struct Activity {
-    model: String,
-    operation: String,
-    status: i32,
-    total_tokens: i32,
-    latency_ms: i32,
-    created_at: time::OffsetDateTime,
-}
+use crate::ui::WebApp;
+use crate::ui::{datetime, millis};
 
 #[page("/")]
 pub async fn page(cx: &Cx) -> Result<impl View> {
     let app = context::<WebApp>(cx);
-    let user = require(cx, &app.pool).await?;
-    let requests: i64 = sqlx::query_scalar(
-        "select coalesce(sum(requests), 0)::bigint from usage_buckets where bucket > now() - interval '24 hours'",
-    )
-    .fetch_one(&app.pool)
-    .await
-    .map_err(crate::sessions::oops)?;
-    let tokens: i64 = sqlx::query_scalar(
-        "select coalesce(sum(prompt_tokens + completion_tokens), 0)::bigint from usage_buckets where bucket > now() - interval '24 hours'",
-    )
-    .fetch_one(&app.pool)
-    .await
-    .map_err(crate::sessions::oops)?;
-    let cost: f64 = sqlx::query_scalar(
-        "select coalesce(sum(cost), 0)::float8 from usage_buckets where bucket > now() - interval '24 hours'",
-    )
-    .fetch_one(&app.pool)
-    .await
-    .map_err(crate::sessions::oops)?;
-    let users: i64 = sqlx::query_scalar("select count(*) from users")
-        .fetch_one(&app.pool)
+    let user = require(cx, &app.store).await?;
+    let stats = app
+        .store
+        .dashboard_stats()
         .await
         .map_err(crate::sessions::oops)?;
-    let model_count: i64 = sqlx::query_scalar("select count(*) from virtual_models where enabled")
-        .fetch_one(&app.pool)
+    let activity = app
+        .store
+        .recent_requests(12)
         .await
         .map_err(crate::sessions::oops)?;
-    let token_count: i64 = sqlx::query_scalar(
-        "select count(*) from api_tokens where revoked_at is null and (expires_at is null or expires_at > now())",
-    )
-    .fetch_one(&app.pool)
-    .await
-    .map_err(crate::sessions::oops)?;
-
-    let rows = sqlx::query(
-        r#"
-        select model, operation, status, total_tokens, latency_ms, created_at
-        from request_logs
-        order by created_at desc
-        limit 12
-        "#,
-    )
-    .fetch_all(&app.pool)
-    .await
-    .map_err(crate::sessions::oops)?;
-    let mut activity = Vec::with_capacity(rows.len());
-    for row in rows {
-        activity.push(Activity {
-            model: row.try_get("model").map_err(crate::sessions::oops)?,
-            operation: row.try_get("operation").map_err(crate::sessions::oops)?,
-            status: row.try_get("status").map_err(crate::sessions::oops)?,
-            total_tokens: row.try_get("total_tokens").map_err(crate::sessions::oops)?,
-            latency_ms: row.try_get("latency_ms").map_err(crate::sessions::oops)?,
-            created_at: row.try_get("created_at").map_err(crate::sessions::oops)?,
-        });
-    }
 
     Ok(view! {
         <div class="flex items-end justify-between gap-4">
@@ -92,30 +38,30 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
         <div class="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <section class="card"><div class="card-body">
                 <p class="text-sm text-muted-foreground">"Requests"</p>
-                <p class="mt-2 text-3xl font-semibold">(requests)</p>
+                <p class="mt-2 text-3xl font-semibold">(stats.requests)</p>
             </div></section>
             <section class="card"><div class="card-body">
                 <p class="text-sm text-muted-foreground">"Tokens"</p>
-                <p class="mt-2 text-3xl font-semibold">(tokens)</p>
+                <p class="mt-2 text-3xl font-semibold">(stats.tokens)</p>
             </div></section>
             <section class="card"><div class="card-body">
                 <p class="text-sm text-muted-foreground">"Cost"</p>
-                <p class="mt-2 text-3xl font-semibold">(format!("${cost:.4}"))</p>
+                <p class="mt-2 text-3xl font-semibold">(format!("${:.4}", stats.cost))</p>
             </div></section>
             <section class="card"><div class="card-body">
                 <p class="text-sm text-muted-foreground">"Models"</p>
-                <p class="mt-2 text-3xl font-semibold">(model_count)</p>
+                <p class="mt-2 text-3xl font-semibold">(stats.models)</p>
             </div></section>
         </div>
 
         <div class="mt-4 grid gap-4 sm:grid-cols-2">
             <section class="card"><div class="card-body">
                 <p class="text-sm text-muted-foreground">"Users"</p>
-                <p class="mt-2 text-2xl font-semibold">(users)</p>
+                <p class="mt-2 text-2xl font-semibold">(stats.users)</p>
             </div></section>
             <section class="card"><div class="card-body">
                 <p class="text-sm text-muted-foreground">"Active API tokens"</p>
-                <p class="mt-2 text-2xl font-semibold">(token_count)</p>
+                <p class="mt-2 text-2xl font-semibold">(stats.active_tokens)</p>
             </div></section>
         </div>
 

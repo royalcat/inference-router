@@ -12,5 +12,6 @@ pub mod db;
 pub mod observer;
 pub mod oidc;
 pub mod sessions;
+pub mod store;
 pub mod tokens;
 pub mod ui;

@@ -31,3 +31,10 @@ dev:
 
 bootstrap: bundle
 	DATABASE_URL=$(DATABASE_URL) cargo run -p inference-server -- admin bootstrap --email admin@example.com
+
+test-turso:
+	cargo test -p inference-api -p inference-api-axum -p inference-router
+	cargo test -p inference-server --test turso
+
+run-turso: bundle
+	DATABASE_URL=turso:./data/router.db cargo run -p inference-server

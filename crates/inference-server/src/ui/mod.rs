@@ -13,7 +13,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use sqlx::PgPool;
 use topcoat::asset::{Asset, AssetBundle, RouterBuilderAssetExt};
 use topcoat::context::{Cx, context};
 use topcoat::cookie::CookieLayer;
@@ -30,13 +29,14 @@ use crate::config::Config;
 use crate::crypto::MasterKey;
 use crate::oidc::OidcClient;
 use crate::sessions::{SESSION_LIFETIME_DAYS, current, oops};
+use crate::store::Store;
 
 pub const STYLESHEET: Asset = tailwind::stylesheet!();
 
 /// State shared by every Topcoat page.
 #[derive(Clone)]
 pub struct WebApp {
-    pub pool: PgPool,
+    pub store: Arc<dyn Store>,
     pub config: Arc<Config>,
     pub master_key: MasterKey,
     pub oidc: Option<OidcClient>,
@@ -45,14 +45,14 @@ pub struct WebApp {
 
 impl WebApp {
     pub fn new(
-        pool: PgPool,
+        store: Arc<dyn Store>,
         config: Arc<Config>,
         master_key: MasterKey,
         oidc: Option<OidcClient>,
         engine: Arc<ReloadableEngine>,
     ) -> Self {
         Self {
-            pool,
+            store,
             config,
             master_key,
             oidc,
@@ -91,6 +91,7 @@ pub fn router_with_assets(web: WebApp, api: Router, assets: AssetBundle) -> Topc
         .route(batches::download)
         .route(batches::cancel)
         .route(TowerRoute::any("/v1/{*rest}", api.clone()))
+        .route(TowerRoute::any("/api/{*rest}", api.clone()))
         .route(TowerRoute::any("/api/v1/{*rest}", api.clone()))
         .route(TowerRoute::any("/health", api))
         .assets(assets)
@@ -106,7 +107,7 @@ pub fn router_with_assets(web: WebApp, api: Router, assets: AssetBundle) -> Topc
 #[layout("/")]
 async fn shell(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
     let app = context::<WebApp>(cx);
-    let signed_in = current(cx, &app.pool).await?;
+    let signed_in = current(cx, &app.store).await?;
     Ok(view! {
         <!DOCTYPE html>
         <html lang="en">
@@ -161,17 +162,13 @@ pub async fn render_html(view: impl View, cx: &Cx) -> Result<Html<String>> {
 }
 
 /// Record an admin action without failing the request.
-pub async fn audit(pool: &PgPool, actor: Option<uuid::Uuid>, action: &str, target: Option<&str>) {
-    let result = sqlx::query(
-        "insert into audit_log (id, actor_user_id, action, target) values ($1, $2, $3, $4)",
-    )
-    .bind(uuid::Uuid::now_v7())
-    .bind(actor)
-    .bind(action)
-    .bind(target)
-    .execute(pool)
-    .await;
-    if let Err(error) = result {
+pub async fn audit(
+    store: &Arc<dyn Store>,
+    actor: Option<uuid::Uuid>,
+    action: &str,
+    target: Option<&str>,
+) {
+    if let Err(error) = store.audit(actor, action, target).await {
         tracing::warn!(%error, "could not write audit log");
     }
 }

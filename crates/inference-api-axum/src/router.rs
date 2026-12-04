@@ -10,19 +10,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Extension, Multipart, Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use futures_util::{StreamExt, stream};
 use serde_json::{Value, json};
 
 use inference_api::batch::{BatchService, DisabledBatches};
-use inference_api::dialect::{anthropic, openai, systemone};
+use inference_api::dialect::{anthropic, ollama, openai, systemone};
 use inference_api::engine::{CallContext, Principal};
 use inference_api::error::{ApiError, ErrorKind};
 use inference_api::service::InferenceService;
@@ -144,6 +144,20 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/embeddings", post(embeddings))
         .route("/v1/systemone", post(decisions))
         .route("/api/v1/systemone", post(decisions))
+        .route("/api/version", get(ollama_version))
+        .route("/api/tags", get(ollama_tags))
+        .route("/api/show", post(ollama_show))
+        .route("/api/chat", post(ollama_chat))
+        .route("/api/generate", post(ollama_generate))
+        .route("/api/embed", post(ollama_embed))
+        .route("/api/embeddings", post(ollama_embeddings))
+        .route("/api/ps", get(ollama_ps))
+        .route("/api/pull", any(ollama_unsupported))
+        .route("/api/create", any(ollama_unsupported))
+        .route("/api/copy", any(ollama_unsupported))
+        .route("/api/delete", any(ollama_unsupported))
+        .route("/api/push", any(ollama_unsupported))
+        .route("/api/blobs/{*path}", any(ollama_unsupported))
         .route("/v1/files", post(create_file))
         .route("/v1/files/{id}", get(get_file))
         .route("/v1/files/{id}/content", get(get_file_content))
@@ -202,6 +216,232 @@ async fn list_models_openrouter(
 ) -> Response {
     let models = state.service.models_for(&context);
     (StatusCode::OK, Json(openai::openrouter_model_list(&models))).into_response()
+}
+
+async fn ollama_version() -> Json<Value> {
+    Json(ollama::version())
+}
+
+async fn ollama_tags(
+    State(state): State<ApiState>,
+    Extension(context): Extension<CallContext>,
+) -> Response {
+    let models = state.service.models_for(&context);
+    (StatusCode::OK, Json(ollama::model_list(&models))).into_response()
+}
+
+async fn ollama_ps() -> Json<Value> {
+    Json(json!({"models": []}))
+}
+
+async fn ollama_show(
+    State(state): State<ApiState>,
+    Extension(context): Extension<CallContext>,
+    body: Bytes,
+) -> Response {
+    let model = match ollama::decode_show_request(&body) {
+        Ok(model) => model,
+        Err(error) => return ollama_error_response(&error),
+    };
+    match state.service.resolve_model(&model, &context) {
+        Ok(card) => (StatusCode::OK, Json(ollama::show(&card))).into_response(),
+        Err(error) => ollama_error_response(&error),
+    }
+}
+
+async fn ollama_chat(
+    State(state): State<ApiState>,
+    Extension(context): Extension<CallContext>,
+    body: Bytes,
+) -> Response {
+    let request = match ollama::decode_chat_request(&body) {
+        Ok(request) => request,
+        Err(error) => return ollama_error_response(&error),
+    };
+    let mut context = context;
+    context.attributes.insert(
+        "request_body".to_string(),
+        serde_json::to_value(&request).unwrap_or_default(),
+    );
+    if request.is_streaming() {
+        ollama_stream_chat(state, context, request).await
+    } else {
+        match state.service.chat_complete(request, context).await {
+            Ok(response) => {
+                (StatusCode::OK, Json(ollama::chat_response(&response))).into_response()
+            }
+            Err(error) => ollama_error_response(&error),
+        }
+    }
+}
+
+async fn ollama_stream_chat(
+    state: ApiState,
+    context: CallContext,
+    request: ChatRequest,
+) -> Response {
+    let stream = match state.service.chat(request.clone(), context).await {
+        Ok(stream) => stream,
+        Err(error) => return ollama_error_response(&error),
+    };
+    let encoder = ollama::ChatStreamEncoder::new(request.model);
+    let initial = (stream, encoder, VecDeque::<Value>::new(), false);
+    let lines = stream::unfold(initial, |state| async move {
+        let (mut stream, mut encoder, mut queue, mut ended) = state;
+        loop {
+            if let Some(line) = queue.pop_front() {
+                return Some((
+                    Ok::<_, Infallible>(ndjson_line(&line)),
+                    (stream, encoder, queue, ended),
+                ));
+            }
+            if ended {
+                return None;
+            }
+            match stream.next().await {
+                Some(Ok(event)) => queue.extend(encoder.encode(&event)),
+                Some(Err(error)) => {
+                    queue.push_back(ollama::error_json(&error));
+                    ended = true;
+                }
+                None => {
+                    queue.extend(encoder.finish());
+                    ended = true;
+                }
+            }
+        }
+    });
+    ndjson_response(lines)
+}
+
+async fn ollama_generate(
+    State(state): State<ApiState>,
+    Extension(context): Extension<CallContext>,
+    body: Bytes,
+) -> Response {
+    let request = match ollama::decode_generate_request(&body) {
+        Ok(request) => request,
+        Err(error) => return ollama_error_response(&error),
+    };
+    let mut context = context;
+    context.attributes.insert(
+        "request_body".to_string(),
+        serde_json::to_value(&request).unwrap_or_default(),
+    );
+    if request.is_streaming() {
+        ollama_stream_generate(state, context, request).await
+    } else {
+        match state.service.chat_complete(request, context).await {
+            Ok(response) => {
+                (StatusCode::OK, Json(ollama::generate_response(&response))).into_response()
+            }
+            Err(error) => ollama_error_response(&error),
+        }
+    }
+}
+
+async fn ollama_stream_generate(
+    state: ApiState,
+    context: CallContext,
+    request: ChatRequest,
+) -> Response {
+    let stream = match state.service.chat(request.clone(), context).await {
+        Ok(stream) => stream,
+        Err(error) => return ollama_error_response(&error),
+    };
+    let encoder = ollama::GenerateStreamEncoder::new(request.model);
+    let initial = (stream, encoder, VecDeque::<Value>::new(), false);
+    let lines = stream::unfold(initial, |state| async move {
+        let (mut stream, mut encoder, mut queue, mut ended) = state;
+        loop {
+            if let Some(line) = queue.pop_front() {
+                return Some((
+                    Ok::<_, Infallible>(ndjson_line(&line)),
+                    (stream, encoder, queue, ended),
+                ));
+            }
+            if ended {
+                return None;
+            }
+            match stream.next().await {
+                Some(Ok(event)) => queue.extend(encoder.encode(&event)),
+                Some(Err(error)) => {
+                    queue.push_back(ollama::error_json(&error));
+                    ended = true;
+                }
+                None => {
+                    queue.extend(encoder.finish());
+                    ended = true;
+                }
+            }
+        }
+    });
+    ndjson_response(lines)
+}
+
+async fn ollama_embed(
+    State(state): State<ApiState>,
+    Extension(context): Extension<CallContext>,
+    body: Bytes,
+) -> Response {
+    let request = match ollama::decode_embed_request(&body) {
+        Ok(request) => request,
+        Err(error) => return ollama_error_response(&error),
+    };
+    let mut context = context;
+    context.attributes.insert(
+        "request_body".to_string(),
+        serde_json::to_value(&request).unwrap_or_default(),
+    );
+    match state.service.embeddings(request, context).await {
+        Ok(response) => (StatusCode::OK, Json(ollama::embed_response(&response))).into_response(),
+        Err(error) => ollama_error_response(&error),
+    }
+}
+
+async fn ollama_embeddings(
+    State(state): State<ApiState>,
+    Extension(context): Extension<CallContext>,
+    body: Bytes,
+) -> Response {
+    let request = match ollama::decode_legacy_embedding_request(&body) {
+        Ok(request) => request,
+        Err(error) => return ollama_error_response(&error),
+    };
+    let mut context = context;
+    context.attributes.insert(
+        "request_body".to_string(),
+        serde_json::to_value(&request).unwrap_or_default(),
+    );
+    match state.service.embeddings(request, context).await {
+        Ok(response) => (
+            StatusCode::OK,
+            Json(ollama::legacy_embedding_response(&response)),
+        )
+            .into_response(),
+        Err(error) => ollama_error_response(&error),
+    }
+}
+
+async fn ollama_unsupported() -> Response {
+    ollama_error_response(&ApiError::unsupported("not supported by inference-router"))
+}
+
+fn ndjson_response(
+    stream: impl futures_util::Stream<Item = Result<Bytes, Infallible>> + Send + 'static,
+) -> Response {
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/x-ndjson")],
+        Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+fn ndjson_line(value: &Value) -> Bytes {
+    let mut bytes = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    bytes.push(b'\n');
+    Bytes::from(bytes)
 }
 
 async fn chat_completions(
@@ -576,8 +816,22 @@ fn error_response(path: &str, error: &ApiError) -> Response {
     if path.ends_with("/v1/messages") {
         return anthropic_error_response(error);
     }
+    if path.starts_with("/api/") && !path.starts_with("/api/v1/") {
+        return ollama_error_response(error);
+    }
     let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut response = (status, Json(json!({"error": error_json(error)}))).into_response();
+    if let Some(seconds) = error.retry_after_s
+        && let Ok(value) = HeaderValue::from_str(&seconds.to_string())
+    {
+        response.headers_mut().insert("retry-after", value);
+    }
+    response
+}
+
+fn ollama_error_response(error: &ApiError) -> Response {
+    let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut response = (status, Json(ollama::error_json(error))).into_response();
     if let Some(seconds) = error.retry_after_s
         && let Ok(value) = HeaderValue::from_str(&seconds.to_string())
     {

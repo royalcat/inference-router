@@ -11,7 +11,7 @@ use crate::ui::WebApp;
 #[page]
 async fn page(cx: &Cx) -> Result<impl View> {
     let app = context::<WebApp>(cx);
-    require(cx, &app.pool).await?;
+    require(cx, &app.store).await?;
     let oidc = app
         .config
         .oidc

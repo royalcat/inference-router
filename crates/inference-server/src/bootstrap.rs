@@ -1,33 +1,38 @@
 //! One-time admin bootstrap and recovery links.
 
+use std::sync::Arc;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::Rng;
 use sha2::{Digest, Sha256};
-use sqlx::PgPool;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::store::{Store, StoreError, StoreResult, UserRecord};
+
 /// Create (or reuse) a user and return a one-time sign-in token.
-pub async fn create(pool: &PgPool, email: &str, role: &str) -> Result<(Uuid, String), sqlx::Error> {
+pub async fn create(
+    store: &Arc<dyn Store>,
+    email: &str,
+    role: &str,
+) -> StoreResult<(Uuid, String)> {
     let email = email.trim().to_ascii_lowercase();
-    let existing: Option<Uuid> = sqlx::query_scalar("select id from users where email = $1")
-        .bind(&email)
-        .fetch_optional(pool)
-        .await?;
-    let user_id = if let Some(id) = existing {
-        sqlx::query("update users set role = $2, disabled = false where id = $1")
-            .bind(id)
-            .bind(role)
-            .execute(pool)
-            .await?;
-        id
+    let user_id = if let Some(user) = store.user_by_email(&email).await? {
+        store.set_user_role(user.id, role, false).await?;
+        user.id
     } else {
         let id = Uuid::now_v7();
-        sqlx::query("insert into users (id, email, name, role) values ($1, $2, $2, $3)")
-            .bind(id)
-            .bind(&email)
-            .bind(role)
-            .execute(pool)
+        store
+            .insert_user(&UserRecord {
+                id,
+                email: email.clone(),
+                name: email.clone(),
+                role: role.to_string(),
+                disabled: false,
+                created_at: OffsetDateTime::now_utc(),
+                last_login_at: None,
+            })
             .await?;
         id
     };
@@ -36,24 +41,18 @@ pub async fn create(pool: &PgPool, email: &str, role: &str) -> Result<(Uuid, Str
     rand::rng().fill_bytes(&mut bytes);
     let token = URL_SAFE_NO_PAD.encode(bytes);
     let hash = Sha256::digest(token.as_bytes()).to_vec();
-    sqlx::query(
-        "insert into bootstrap_tokens (token_hash, user_id, expires_at) values ($1, $2, now() + interval '30 minutes')",
-    )
-    .bind(hash)
-    .bind(user_id)
-    .execute(pool)
-    .await?;
+    store
+        .insert_bootstrap_token(
+            &hash,
+            user_id,
+            OffsetDateTime::now_utc() + time::Duration::minutes(30),
+        )
+        .await?;
     Ok((user_id, token))
 }
 
 /// Consume a one-time token and return the user it belongs to.
-pub async fn consume(pool: &PgPool, token: &str) -> Result<Option<Uuid>, sqlx::Error> {
+pub async fn consume(store: &Arc<dyn Store>, token: &str) -> Result<Option<Uuid>, StoreError> {
     let hash = Sha256::digest(token.trim().as_bytes()).to_vec();
-    let user_id: Option<Uuid> = sqlx::query_scalar(
-        "delete from bootstrap_tokens where token_hash = $1 and used_at is null and expires_at > now() returning user_id",
-    )
-    .bind(hash)
-    .fetch_optional(pool)
-    .await?;
-    Ok(user_id)
+    store.consume_bootstrap_token(&hash).await
 }

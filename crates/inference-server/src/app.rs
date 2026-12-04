@@ -12,13 +12,13 @@ use inference_api::types::{
 };
 use inference_api_axum::router::{ApiState, Authenticator, router};
 use inference_router::engine::RouterEngine;
-use sqlx::PgPool;
 use tower_http::trace::TraceLayer;
 
-use crate::batch::PostgresBatches;
+use crate::batch::Batches;
 use crate::catalog_loader::load_catalog;
 use crate::crypto::MasterKey;
 use crate::observer::DbObserver;
+use crate::store::Store;
 use crate::tokens::TokenStore;
 
 #[derive(Clone)]
@@ -27,9 +27,9 @@ pub struct DbAuthenticator {
 }
 
 impl DbAuthenticator {
-    pub fn new(pool: PgPool) -> Self {
+    pub fn new(store: Arc<dyn Store>) -> Self {
         Self {
-            tokens: TokenStore::new(pool),
+            tokens: TokenStore::new(store),
         }
     }
 }
@@ -41,27 +41,27 @@ impl Authenticator for DbAuthenticator {
     }
 }
 
-/// An engine whose provider/model graph can be rebuilt from Postgres without
-/// restarting the process.
+/// An engine whose provider/model graph can be rebuilt from the database
+/// without restarting the process.
 pub struct ReloadableEngine {
-    pool: PgPool,
+    store: Arc<dyn Store>,
     master_key: MasterKey,
     current: RwLock<Arc<RouterEngine>>,
 }
 
 impl ReloadableEngine {
-    pub async fn load(pool: PgPool, master_key: MasterKey) -> Result<Arc<Self>, ApiError> {
-        let catalog = load_catalog(&pool, &master_key).await?;
+    pub async fn load(store: Arc<dyn Store>, master_key: MasterKey) -> Result<Arc<Self>, ApiError> {
+        let catalog = load_catalog(&store, &master_key).await?;
         let engine = RouterEngine::new(catalog)?;
         Ok(Arc::new(Self {
-            pool,
+            store,
             master_key,
             current: RwLock::new(Arc::new(engine)),
         }))
     }
 
     pub async fn reload(&self) -> Result<(), ApiError> {
-        let catalog = load_catalog(&self.pool, &self.master_key).await?;
+        let catalog = load_catalog(&self.store, &self.master_key).await?;
         let engine = RouterEngine::new(catalog)?;
         *self
             .current
@@ -117,17 +117,17 @@ impl Engine for ReloadableEngine {
     }
 }
 
-/// Build the inference API router backed by Postgres.
+/// Build the inference API router backed by the selected database.
 pub async fn build_api(
-    pool: PgPool,
+    store: Arc<dyn Store>,
     master_key: &MasterKey,
 ) -> Result<(Router, Arc<ReloadableEngine>, InferenceService), ApiError> {
-    let engine = ReloadableEngine::load(pool.clone(), master_key.clone()).await?;
+    let engine = ReloadableEngine::load(store.clone(), master_key.clone()).await?;
     let service = InferenceService::new(engine.clone() as Arc<dyn Engine>)
-        .with_observer(Arc::new(DbObserver::new(pool.clone())));
+        .with_observer(Arc::new(DbObserver::new(store.clone())));
     let state = ApiState::new(service.clone())
-        .with_authenticator(Arc::new(DbAuthenticator::new(pool.clone())))
-        .with_batches(Arc::new(PostgresBatches::new(pool)));
+        .with_authenticator(Arc::new(DbAuthenticator::new(store.clone())))
+        .with_batches(Arc::new(Batches::new(store)));
     Ok((
         router(state).layer(TraceLayer::new_for_http()),
         engine,
