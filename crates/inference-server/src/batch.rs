@@ -447,6 +447,10 @@ async fn process_item(
             return Ok(());
         }
     };
+    let mut context = context;
+    context
+        .attributes
+        .insert("request_body".to_string(), item.body.clone());
     let outcome = execute(inference, &context, &item.url, item.body.clone()).await;
     match outcome {
         Ok((body, usage)) => {
