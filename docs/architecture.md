@@ -1,0 +1,154 @@
+# Architecture
+
+## Goals
+
+1. One Rust library that any inference project embeds to expose standard APIs.
+2. One router application that hosts those APIs in front of multiple upstreams,
+   with users, tokens, logging and usage accounting.
+3. No vendor-specific request types leaking into every project.
+
+## Components
+
+### `inference-api`
+
+Canonical contract:
+
+- `ChatRequest` / `ChatResponse` / `ChatEvent`
+- `EmbeddingRequest` / `EmbeddingResponse`
+- `DecisionRequest` / `DecisionResponse` (SystemOne)
+- `ModelCard` (OpenRouter-shaped) and `Capabilities`
+- `ApiError`
+- `Engine` trait
+- `InferenceService` (transport-free execution, usage aggregation, observer hooks)
+- `BatchService` contract and OpenAI-compatible batch types
+- dialect modules (`openai`, `anthropic`, `systemone`, `ollama`)
+
+`Engine::chat` always returns a stream. A non-streaming client gets the same
+stream aggregated by `InferenceService::chat_complete`. This keeps cancellation,
+usage extraction and error handling on one path.
+
+`InferenceService` is also the batch execution path: HTTP handlers and batch
+workers call the same methods, so routing, fallback, usage and per-token logging
+behave identically.
+
+### `inference-api-axum`
+
+The first HTTP adapter. It owns:
+
+- route registration for OpenAI, Anthropic Messages, SystemOne and batch files
+- multipart file upload
+- body limits
+- `Authenticator` and `ApiObserver` hooks
+- OpenAI/OpenRouter and Anthropic SSE encoding
+- error projections per dialect
+- batch file/batch routes when a `BatchService` is present
+
+The core crate never depends on axum. Another adapter can be added later.
+
+### `inference-router`
+
+Implements `Engine` over deployments:
+
+- `Catalog`: providers, virtual models, deployments
+- capability filtering before policy
+- priority / weighted / round-robin policy
+- fallback and retry on retryable upstream errors
+- OpenAI-compatible upstream client with SSE parsing
+- room for Anthropic and SystemOne clients
+
+### `inference-server`
+
+The application:
+
+- Postgres schema and repositories
+- OIDC login and server-side sessions
+- optional one-time bootstrap links for the first admin
+- per-user API tokens, scopes and model allowlists
+- request logging and hourly usage rollups
+- provider/model/deployment management
+- async batch worker
+- Topcoat UI
+- axum inference router mounted through Topcoat's `TowerRoute`
+
+The server is a pure HTTP gateway. It does not link model runtimes.
+
+## Request flow
+
+```text
+client
+  -> Topcoat tower router
+  -> axum inference router
+  -> auth middleware (Postgres token lookup)
+  -> dialect decode
+  -> InferenceService
+  -> ReloadableEngine snapshot
+  -> RouterEngine
+  -> deployment policy
+  -> upstream provider (HTTP)
+  -> SSE parser
+  -> dialect encoder
+  -> client
+  -> ApiObserver (request log, usage, cost)
+```
+
+Management actions in the UI call the same service/repository layer directly.
+A future management JSON API can wrap those services without changing the
+inference path.
+
+## Storage
+
+Postgres is the only database. Tables:
+
+- `users`, `sessions`, `oidc_links`, `oidc_states`, `bootstrap_tokens`
+- `api_tokens`
+- `providers`, `virtual_models`, `deployments`
+- `request_logs`, `usage_buckets`
+- `batch_files`, `batch_jobs`, `batch_items`
+- `settings`, `audit_log`
+
+Provider API keys are encrypted with a master key from the environment. API
+tokens are stored as SHA-256 hashes; only a prefix is kept for display. Bootstrap
+tokens are single-use and expire after 30 minutes.
+
+## Batch execution
+
+OpenAI-compatible file batches are the primary contract:
+
+1. `POST /v1/files` stores a JSONL file in Postgres (`bytea`, 64 MB cap).
+2. `POST /v1/batches` validates and enqueues items.
+3. Workers claim items with `FOR UPDATE SKIP LOCKED`.
+4. Each item executes through `InferenceService` with the submitting token's
+   context and logging policy.
+5. Results are materialized as an output JSONL file and exposed as a batch file.
+
+Cancellation flips `cancel_requested`; pending items are not claimed and the job
+is finalized as cancelled. Revoking a token makes pending items fail with an
+authentication error.
+
+## Topcoat and axum
+
+Topcoat 0.12 owns pages, sessions, CSRF cookie behavior, assets and the outer
+router. The axum inference router is mounted with `TowerRoute` under `/v1`,
+`/api/v1` and `/health`. SSE routes must not be compressed or buffered; disable
+proxy buffering in front of the server.
+
+Explicit Topcoat paths (`#[route(GET "/...")]`, `#[page("/")]`) are not
+discovered by `module_router!()`; they are registered in `ui::router_with_assets`.
+
+## Security
+
+- OIDC authorization code + PKCE; server-side sessions; `SameSite` cookies.
+- API tokens are hashed at rest and shown once.
+- Provider secrets encrypted at rest; never rendered back.
+- Per-token logging modes: `off`, `metadata`, `bodies`.
+- Data URLs and long strings are redacted from stored bodies.
+- Body limits, timeouts, capability filtering and token model allowlists.
+- Audit log for admin actions and token lifecycle.
+
+## Known gaps
+
+- No worker lease/reaper; a crash while an item is `running` needs manual repair.
+- Anthropic provider client is not wired on the routing side; hosting the
+  Anthropic wire format is complete.
+- No OpenAI Responses API or native Ollama `/api/*`.
+- Management JSON API is not exposed; the UI is the management surface.

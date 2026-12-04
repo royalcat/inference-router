@@ -1,0 +1,42 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/inference-api",
+    "crates/inference-api-axum",
+    "crates/inference-router",
+    "crates/inference-server",
+]
+default-members = [
+    "crates/inference-api",
+    "crates/inference-api-axum",
+    "crates/inference-router",
+    "crates/inference-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.23"
+bytes = "1"
+futures-core = "0.3"
+futures-util = "0.3"
+http = "1"
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls", "http2", "form"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "json", "uuid", "time", "macros"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal", "sync", "fs"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+topcoat = { version = "0.12.1", features = ["tailwind", "tower", "htmx"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["trace", "cors", "limit", "request-id"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v7", "serde"] }

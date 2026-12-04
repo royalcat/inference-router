@@ -1,0 +1,38 @@
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: inference
+      POSTGRES_PASSWORD: inference
+      POSTGRES_DB: inference
+    ports:
+      - "55432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U inference -d inference"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  server:
+    build: .
+    environment:
+      DATABASE_URL: postgres://inference:inference@postgres:5432/inference
+      INFERENCE_BIND: 0.0.0.0:8080
+      INFERENCE_PUBLIC_URL: ${INFERENCE_PUBLIC_URL:-http://localhost:18080}
+      INFERENCE_MASTER_KEY: ${INFERENCE_MASTER_KEY:-}
+      INFERENCE_ADMIN_EMAILS: ${INFERENCE_ADMIN_EMAILS:-}
+      INFERENCE_OIDC_ISSUER: ${INFERENCE_OIDC_ISSUER:-}
+      INFERENCE_OIDC_CLIENT_ID: ${INFERENCE_OIDC_CLIENT_ID:-}
+      INFERENCE_OIDC_CLIENT_SECRET: ${INFERENCE_OIDC_CLIENT_SECRET:-}
+      INFERENCE_OIDC_REDIRECT_URL: ${INFERENCE_OIDC_REDIRECT_URL:-}
+      RUST_LOG: ${RUST_LOG:-info,sqlx=warn}
+    ports:
+      - "18080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+volumes:
+  pgdata:
