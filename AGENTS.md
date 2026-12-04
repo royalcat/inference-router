@@ -2,107 +2,308 @@
 
 Guidance for future agents working in this repository.
 
-## Rules
+## Project
 
-- Use English.
-- Do not hardcode `$CARGO_TARGET_DIR`; it may be shared.
-- Run targeted checks while iterating. Run the full gates at milestone ends.
-- Keep the library free of axum, Postgres, users and UI. Dependencies point
-  `inference-server -> inference-router -> inference-api` and
-  `inference-api-axum -> inference-api`.
-- The server is a pure HTTP gateway. Do not link model runtimes (Burn, NPU,
-  llama.cpp, etc.) into `inference-server`.
-- Postgres and the in-process Turso engine are the two supported backends.
-  There is no SQLite fallback. All persistence goes through `server/src/store/`.
-- Management is UI-first. Do not add public management JSON APIs unless the
-  task explicitly asks for them.
-- OpenRouter is the reference for the inference wire surface only.
-- Never log provider API keys, bootstrap tokens, API tokens, or OIDC client
-  secrets. The DB stores token hashes and encrypted provider keys.
+`inference-router` is a Rust workspace with two products that share one contract:
+
+1. A reusable **inference API library** that inference projects embed. A project
+   implements one `Engine` adapter and gets OpenAI/OpenRouter, Anthropic Messages,
+   native Ollama, SystemOne, embeddings, streaming and async batch wiring.
+2. A **gateway and control plane** that hosts those APIs in front of HTTP
+   inference providers, with OIDC SSO, per-user API tokens, per-token logging,
+   usage statistics, batch jobs and a Topcoat web UI.
+
+The library never depends on the server. Dependencies point:
+
+```text
+inference-server -> inference-router -> inference-api
+inference-api-axum -> inference-api
+```
+
+The server is a pure HTTP gateway. Do not link model runtimes (Burn, NPU,
+llama.cpp, etc.) into `inference-server`; those stay in the inference projects
+that implement `Engine`.
+
+## Status
+
+Recent commits:
+
+- `df79201` — initial library, router, Postgres control plane, batch and UI.
+- `e80607c` — documentation of the implemented surface and batch worker.
+- `ad429e0` — native Ollama API/client, Turso backend, MIT license.
+
+Current implementation status:
+
+- OpenAI/OpenRouter: models, chat completions (SSE/non-stream), embeddings.
+- Anthropic Messages: `/v1/messages` (SSE/non-stream).
+- Native Ollama: `/api/version`, `/api/tags`, `/api/show`, `/api/chat`,
+  `/api/generate`, `/api/embed`, `/api/embeddings`, `/api/ps`.
+- SystemOne: `/v1/systemone`.
+- Async batches: `/v1/files`, `/v1/batches`, status, cancel, output JSONL.
+- Providers: OpenAI-compatible, SystemOne, native Ollama. Anthropic hosting is
+  complete, but the router-side Anthropic provider client is not wired.
+- Storage: Postgres and the in-process Turso engine, both behind `Store`.
+- UI: dashboard, models, providers, tokens, requests, batches, settings, login,
+  bootstrap.
+- Auth: OIDC authorization code + PKCE, sessions, one-time bootstrap links,
+  hashed per-user API tokens.
+- Logging: per-token `off` / `metadata` / `bodies`, hourly usage buckets, audit
+  log and structured request logs.
+- License: MIT.
 
 ## Layout
 
 ```text
-crates/inference-api/        canonical types, Engine, dialects, service, batch
-crates/inference-api-axum/   axum Router builder and HTTP encoding
-crates/inference-router/     catalog, provider clients, fallback policy
-crates/inference-server/     Topcoat UI, Postgres/Turso, OIDC, tokens, logs/stats, batch
-crates/inference-server/src/store/  Store contract + Postgres/Turso backends
-crates/inference-server/migrations/ postgres/ and turso/
-docs/                        architecture and ADRs
+crates/inference-api/
+  src/types/             canonical request/response/model/usage types
+  src/engine.rs          Engine trait, CallContext, Principal
+  src/service.rs         InferenceService, ApiObserver, limits, usage
+  src/stream.rs          ChatEvent aggregation
+  src/dialect/           openai, anthropic, systemone, ollama
+  src/batch.rs           batch contract/types
+  src/testkit.rs         FakeEngine and test helpers
+  src/dialect/ollama.rs  native Ollama DTOs, NDJSON encoders
+crates/inference-api-axum/
+  src/router.rs          axum routes, SSE/NDJSON, multipart, auth/observer hooks
+  tests/                 OpenAI, Anthropic, Ollama integration tests
+crates/inference-router/
+  src/catalog.rs         providers, virtual models, deployments, policies
+  src/client/openai.rs   OpenAI-compatible upstream + SSE
+  src/client/ollama.rs   native Ollama upstream + NDJSON
+  src/engine.rs          RouterEngine, ProviderRegistry, public model rewrite
+  src/policy.rs          capability filter/fallback helpers
+crates/inference-server/
+  src/store/mod.rs       Store contract + records (single source of truth)
+  src/store/postgres.rs  Postgres implementation (sqlx)
+  src/store/turso.rs     in-process Turso implementation
+  migrations/postgres/      SQLx migrations
+  migrations/turso/         SQLite/Turso schema
+  src/app.rs             ReloadableEngine, DbAuthenticator, build_api
+  src/batch.rs           Batches service + worker
+  src/catalog_loader.rs  Store records -> router Catalog
+  src/tokens.rs          token create/list/revoke/authenticate
+  src/sessions.rs        Topcoat session helpers
+  src/oidc.rs            OIDC discovery/PKCE/ID-token verification
+  src/bootstrap.rs       one-time admin links
+  src/observer.rs        request logs + usage buckets
+  src/ui/                Topcoat pages, layout, audit helper
+docs/                    architecture, compatibility, ADRs
 ```
 
-## Current contracts
+## Rules
 
-- `Engine::chat` always returns a stream. Non-stream responses are aggregated by
-  `InferenceService::chat_complete`.
-- `ChatRequest` and `ChatResponse` follow the OpenAI/OpenRouter wire shape;
-  Anthropic is an adapter in `inference_api::dialect::anthropic`.
-- Capabilities are checked before routing. A request with video must only reach a
-  deployment that declares video support.
-- `InferenceService` is the shared path for HTTP handlers and batch workers. It
-  owns timeout, observer and usage aggregation.
-- `ApiObserver` runs for every request; the server writes request logs and hourly
-  usage buckets there. `log_mode` comes from the token and lives in
+- Use English.
+- Do not hardcode `$CARGO_TARGET_DIR`; it may be a shared cache.
+- Keep the library free of axum, Postgres, users and UI.
+- All persistence goes through `Store`. Do not add new raw SQL to server modules
+  or UI pages.
+- Postgres and Turso are the two supported backends. There is no SQLite fallback.
+- Management is UI-first. Do not add public management JSON APIs unless asked;
+  the inference API is the public API.
+- OpenRouter is the reference for the inference wire surface only.
+- Never log provider API keys, bootstrap tokens, API tokens or OIDC client
+  secrets. Tokens are hashed; provider keys are encrypted with the master key.
+- Run targeted checks while iterating; run the full gates at the end.
+
+## Core contracts
+
+- `Engine::chat` always returns a stream. `InferenceService::chat_complete`
+  aggregates it for non-streaming clients. Engines may implement only chat,
+  embeddings or decisions; defaults return `unsupported`.
+- Canonical chat is OpenAI/OpenRouter-shaped. Anthropic and Ollama are adapters in
+  `inference-api/src/dialect/`.
+- `InferenceService` is the shared execution path for HTTP handlers and batch
+  workers. It owns timeout, observer calls, usage aggregation and response-body
+  capture.
+- `ApiObserver` receives every finished request. The server writes request logs
+  and hourly usage buckets there. `log_mode` and `sample_rate` live in
   `CallContext.attributes`.
-- Batch jobs live in the selected database. Postgres claims with
-  `FOR UPDATE SKIP LOCKED`; Turso claims with `BEGIN IMMEDIATE`.
-  `inference-server/src/batch.rs` owns retries, cancellation and output
-  materialization.
-- Ollama is a first-class wire surface and upstream provider kind. The server
-  exposes native `/api/*` inference endpoints and the router can target Ollama
-  deployments.
-- The server builds a reloadable routing catalog after provider/model/deployment
-  changes; the UI calls `WebApp::reload()`.
+- Capabilities are filtered before policy. A video request only reaches a
+  deployment that declares `video`; a tools request only reaches a deployment
+  that declares `tools`.
+- `RouterEngine` rewrites the upstream Start event to the public model alias and
+  provider id. Same-dialect passthrough is not implemented yet; canonical
+  translation is the current path.
+- The server reloads the routing catalog after provider/model/deployment changes.
+  `WebApp::reload()` is best-effort and logs failures.
 
-## Topcoat notes
+## Storage
 
-- Topcoat 0.12 pages use `#[page]`; module-derived pages get their path from the
-  module. A page at `/` needs `#[page("/")]` and manual `.page(...)` registration.
-- Explicit `#[route(...)]`/`#[page("/...")]` paths are **not** discovered by
-  `module_router!()`; register them explicitly in `ui::router_with_assets`.
-- `#[route]` handlers return `IntoResponse`, not `View`. Use `render_html` for a
-  view response, or return `Result<()>` with a redirect error.
-- Assets must be staged next to the binary:
+`Store` in `src/store/mod.rs` is the only persistence boundary. It groups:
+
+- users, OIDC state/links, sessions, bootstrap tokens
+- API tokens and token auth/effective records
+- providers, virtual models, deployments
+- request logs, usage buckets, audit log
+- batch files, jobs, items, claim/complete/retry/finalize
+
+### Adding a Store method
+
+1. Add the method and its record type to `store/mod.rs`.
+2. Implement it in `store/postgres.rs` with `sqlx` (`query_as` + `FromRow` where
+   useful) and in `store/turso.rs` with the Turso row helpers.
+3. Use it from server modules/UI; never query a database directly there.
+4. Add a test that runs against both backends when behavior differs.
+
+### Postgres
+
+- `sqlx` runtime queries, no compile-time DB macros.
+- `sqlx::migrate!("./migrations/postgres")`.
+- Timestamps `timestamptz`, JSON `jsonb`, blobs `bytea`, arrays `text[]`.
+- Batch claim: `SELECT ... FOR UPDATE SKIP LOCKED`.
+- Records derive `sqlx::FromRow` where the column names match.
+
+### Turso
+
+- Pin `turso = "=0.9.0-pre.8"`, default features off, features
+  `["mimalloc", "fts", "simd"]`. It is pre-release; do not float it.
+- Local file only (`turso:./data/router.db` or `file:...`); no cloud sync or
+  auth token.
+- Timestamps are integer Unix seconds; JSON is TEXT; blobs are BLOB; booleans
+  are INTEGER 0/1; arrays are JSON TEXT.
+- Batch claim: `BEGIN IMMEDIATE` + select/update in one transaction.
+- The engine takes an exclusive file lock. Run the `admin bootstrap` CLI before
+  starting the server, or stop the server first. Two processes cannot open the
+  same file.
+- UI/stat SQL must use `SUM(CASE ...)` rather than Postgres `FILTER`.
+
+### Configuration
+
+```
+DATABASE_URL=postgres://...                  # Postgres
+DATABASE_URL=turso:./data/router.db          # Turso
+DATABASE_URL=file:./data/router.db           # Turso
+INFERENCE_DB_BACKEND=postgres|turso          # optional override
+INFERENCE_BIND=127.0.0.1:8080
+INFERENCE_PUBLIC_URL=http://127.0.0.1:8080
+INFERENCE_MASTER_KEY=<base64 32 bytes>       # provider-key encryption
+INFERENCE_ADMIN_EMAILS=a@b,c@d
+INFERENCE_OIDC_ISSUER=...
+INFERENCE_OIDC_CLIENT_ID=...
+INFERENCE_OIDC_CLIENT_SECRET=...
+INFERENCE_OIDC_REDIRECT_URL=...
+RUST_LOG=info,sqlx=warn
+```
+
+`INFERENCE_MASTER_KEY` is required for stable provider credentials; if unset the
+server warns and uses an ephemeral key. Generate with `openssl rand -base64 32`.
+
+## Ollama
+
+### Server
+
+The axum adapter owns native Ollama routes under `/api/*`; the server mounts the
+axum router through Topcoat at `/api/{*rest}` in addition to `/v1` and
+`/api/v1`. The same API-token auth applies (bearer or `x-api-key`).
+
+- Chat/generate streaming is NDJSON (`application/x-ndjson`), not SSE.
+- Images are base64 without a `data:` prefix; remote image URLs are rejected for
+  Ollama.
+- `keep_alive`, `template`, `suffix` and `raw` are accepted and ignored.
+- `pull`, `create`, `copy`, `delete`, `push` and `/api/blobs/*` return `501`.
+- `GET /` is not served by the gateway; Topcoat owns `/`. Use `/api/version` for
+  an Ollama identity check.
+- Tool calls have no IDs in Ollama. Canonical IDs are synthesized; multi-turn
+  tool loops are best-effort.
+
+### Client
+
+`ProviderKind::Ollama` uses `OLLAMA` root URLs (`http://host:11434`, not `/v1`).
+The client implements `/api/chat` (streaming NDJSON), `/api/embed` and
+`/api/tags` discovery. Images must be base64 data URLs. Ollama tool calls become
+canonical `ToolCall`s with synthesized IDs. A 200 response containing an
+`{"error": ...}` NDJSON line is not currently surfaced as an error.
+
+## Batch
+
+- Wire contract is OpenAI file batches. JSONL item:
+  `{custom_id, method, url, body}`.
+- Supported `url`: `/v1/chat/completions`, `/v1/messages`, `/v1/embeddings`,
+  `/v1/systemone` (and `/api/v1/*` aliases).
+- Files and output are DB BLOBs. Both backends use the 64 MB cap; no object
+  store yet.
+- Worker claims 8 items, runs them through `InferenceService`, retries retryable
+  errors twice with backoff, then fails the item.
+- Output JSONL is materialized on completion; errors are inline.
+- Cancellation flips `cancel_requested`; pending items are not claimed and the
+  job finalizes as cancelled.
+- **Gap:** there is no lease/reaper. A process crash while an item is `running`
+  leaves it stuck until manually reset. Do not describe the queue as
+  exactly-once.
+
+## UI and auth
+
+- Topcoat 0.12 owns pages, sessions, cookies and assets. The axum inference
+  router is mounted with `TowerRoute`.
+- Explicit `#[route(GET "/...")]` and `#[page("/")]` paths are **not** discovered
+  by `module_router!()`; register them in `ui::router_with_assets`.
+- `#[page]` returns `View`; `#[route]` returns `IntoResponse`. Use
+  `render_html` for a view from a route, or return `Result<()>` for a redirect.
+- Topcoat assets must be staged next to the binary:
   `topcoat asset bundle --package inference-server`.
-- `styles.css` is the Tailwind input; `build.rs` renders it.
+- UI management actions audit to `audit_log`.
+- Sessions are opaque server-side hashes stored in the selected database.
+- OIDC is authorization code + PKCE. Discovery and authorization URL generation
+  are tested; the token exchange/ID-token path still needs an integration test
+  against HomeID or Keycloak.
+- Bootstrap links are single-use, expire in 30 minutes and are printed by
+  `inference-server admin bootstrap --email ...`.
 
-## Build and test
+## Build, test, deploy
 
 ```sh
-make db-up
+make db-up          # Postgres on 127.0.0.1:55432
 make check
-make test        # uses DATABASE_URL default local Postgres
+make test           # full workspace; needs Postgres
+make test-turso     # library tests + Turso server tests; no Postgres
 make clippy
 make fmt
+make bundle         # topcoat asset bundle
+make run            # bundle + Postgres server
+make run-turso      # bundle + Turso server
+make bootstrap      # one-time admin link
 ```
 
-Turso backend: `cargo test -p inference-server --test turso` (the test opens a
-temp Turso file). The engine locks the file exclusively; run the
-`admin bootstrap` CLI before starting the server or stop it first.
-
-Postgres tests create throwaway schemas; they need the dev database. Start it
-with `docker compose up -d postgres` on port 55432.
-
-Bootstrap the first admin:
+Equivalent direct commands:
 
 ```sh
-cargo run -p inference-server -- admin bootstrap --email admin@example.com
+DATABASE_URL=postgres://inference:inference@localhost:55432/inference cargo test --workspace
+cargo test -p inference-server --test turso
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all --check
+topcoat asset bundle --package inference-server
 ```
 
-## Known gaps
+Docker:
 
-- Worker crash while an item is `running` leaves it stuck; a lease/reaper is
-  still to be added.
-- Request body logging stores the aggregated text for streams, not tool-call,
-  reasoning or media deltas.
-- Anthropic provider client (router side) is not wired yet; the Anthropic
-  **hosting** dialect is complete. Adding an Anthropic provider currently fails
-  catalog reload with an unsupported error.
-- Turso is the pre-release `turso` 0.9 engine, pinned exactly. Local file only;
-  cloud sync is not included.
-- Ollama tool calls have no native IDs; canonical IDs are synthesized. Ollama
-  management endpoints (`pull`, `create`, `delete`) return 501.
-- OIDC discovery/authorization-URL generation has a test; token exchange and ID
-  token verification need an integration pass against HomeID or Keycloak.
-- OpenAI Responses API is not implemented.
+```sh
+docker compose up --build                 # Postgres + server on 18080
+docker compose --profile turso up --build # server-turso on 18081 + volume
+```
+
+The Docker image stages the Topcoat bundle next to the binary and runs as
+non-root. Turso data is `/data/router.db` in the `server-turso` profile.
+
+## Security
+
+- API tokens: `sk-ir-...`, SHA-256 hash at rest, prefix displayed, shown once.
+- Provider credentials: ChaCha20-Poly1305 envelope with a master key.
+- Log modes: `off`, `metadata`, `bodies`; data URLs and long strings are
+  redacted before storage.
+- Request body limits: 32 MiB default, 96 MiB for SystemOne.
+- No public management API; the UI is the management surface.
+- Do not log raw tokens, provider keys, OIDC secrets or full media bodies.
+
+## Known gaps / next work
+
+- Batch worker lease/reaper for crashed `running` items.
+- Anthropic router-side provider client (hosting dialect is done).
+- OIDC full-flow integration test against a real IdP.
+- OpenAI Responses API.
+- Native Ollama tool-call ID fidelity and mid-stream error surfacing.
+- Turso cloud sync and object storage for large batches.
+- Adoption of `inference-api` in `rocket-inference` (replace duplicated server
+  route plumbing and verify OpenAI/Ollama/SystemOne parity).
+- Public management JSON API is intentionally out of scope; if added, wrap the
+  existing Store/service layer, not raw SQL.
+- License: MIT.
