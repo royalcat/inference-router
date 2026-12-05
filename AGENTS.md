@@ -131,6 +131,11 @@ docs/                    architecture, compatibility, ADRs
 - Capabilities are filtered before policy. A video request only reaches a
   deployment that declares `video`; a tools request only reaches a deployment
   that declares `tools`.
+- `EmbeddingObject.embedding` is an `EmbeddingVector` (float array or base64
+  string). OpenAI SDK clients request `encoding_format: "base64"` by default, so
+  the gateway must preserve the upstream shape; `as_floats()` decodes it when a
+  native adapter (Ollama) needs numbers. Multimodal embedding inputs
+  (`{"content": [...]}`) pass through as `EmbeddingInput::Content`.
 - `RouterEngine` rewrites the upstream Start event to the public model alias and
   provider id. Same-dialect passthrough is not implemented yet; canonical
   translation is the current path.
