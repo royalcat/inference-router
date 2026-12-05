@@ -113,7 +113,7 @@ impl Engine for FakeEngine {
             .map(|index| EmbeddingObject {
                 object: "embedding".to_string(),
                 index: index as u32,
-                embedding: vec![0.1, 0.2, 0.3, 0.4],
+                embedding: vec![0.1, 0.2, 0.3, 0.4].into(),
                 extra: Default::default(),
             })
             .collect();

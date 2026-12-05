@@ -209,7 +209,7 @@ impl ProviderClient for OllamaClient {
             .map(|(index, embedding)| EmbeddingObject {
                 object: "embedding".to_string(),
                 index: index as u32,
-                embedding,
+                embedding: embedding.into(),
                 ..EmbeddingObject::default()
             })
             .collect();

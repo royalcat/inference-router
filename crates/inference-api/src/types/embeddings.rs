@@ -1,3 +1,4 @@
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -84,9 +85,58 @@ pub struct EmbeddingObject {
     #[serde(default)]
     pub index: u32,
     #[serde(default)]
-    pub embedding: Vec<f32>,
+    pub embedding: EmbeddingVector,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// One embedding vector as returned by an upstream.
+///
+/// OpenAI clients may ask for `encoding_format: "base64"`, in which case the
+/// vector is a base64 string of little-endian f32 values. The router keeps the
+/// upstream shape so the client can decode what it asked for.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EmbeddingVector {
+    Float(Vec<f32>),
+    Base64(String),
+}
+
+impl Default for EmbeddingVector {
+    fn default() -> Self {
+        Self::Float(Vec::new())
+    }
+}
+
+impl From<Vec<f32>> for EmbeddingVector {
+    fn from(values: Vec<f32>) -> Self {
+        Self::Float(values)
+    }
+}
+
+impl EmbeddingVector {
+    /// Decode to floats; base64 is the OpenAI wire format (little-endian f32).
+    pub fn as_floats(&self) -> Option<Vec<f32>> {
+        match self {
+            Self::Float(values) => Some(values.clone()),
+            Self::Base64(encoded) => {
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .ok()?;
+                if bytes.len() % 4 != 0 {
+                    return None;
+                }
+                Some(
+                    bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|chunk| f32::from_le_bytes(*chunk))
+                        .collect(),
+                )
+            }
+        }
+    }
 }
 
 impl EmbeddingResponse {
@@ -126,6 +176,34 @@ mod tests {
         assert_eq!(encoded["input"], input);
         assert_eq!(encoded["dimensions"], 768);
         assert_eq!(encoded["encoding_format"], "float");
+    }
+
+    #[test]
+    fn base64_embeddings_round_trip() {
+        use base64::Engine as _;
+
+        let values = vec![1.0f32, 2.0];
+        let bytes: Vec<u8> = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        let body = serde_json::json!({
+            "object": "list",
+            "data": [{"object": "embedding", "index": 0, "embedding": encoded}],
+            "model": "m"
+        });
+        let response: EmbeddingResponse = serde_json::from_value(body.clone()).unwrap();
+        assert!(matches!(
+            response.data[0].embedding,
+            EmbeddingVector::Base64(_)
+        ));
+        assert_eq!(response.data[0].embedding.as_floats(), Some(values));
+        let encoded_back = serde_json::to_value(&response).unwrap();
+        assert_eq!(
+            encoded_back["data"][0]["embedding"],
+            body["data"][0]["embedding"]
+        );
     }
 
     #[test]

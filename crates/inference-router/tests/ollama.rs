@@ -313,8 +313,8 @@ async fn routes_embeddings_and_maps_usage() {
 
     assert_eq!(response.model, "public-embed");
     assert_eq!(response.data.len(), 2);
-    assert_eq!(response.data[0].embedding, vec![1.0, 2.0, 3.0]);
-    assert_eq!(response.data[1].embedding, vec![2.0, 2.0, 3.0]);
+    assert_eq!(response.data[0].embedding, vec![1.0, 2.0, 3.0].into());
+    assert_eq!(response.data[1].embedding, vec![2.0, 2.0, 3.0].into());
     assert_eq!(response.usage.unwrap().prompt_tokens, 8);
 
     let captured = state.embed_requests.lock().unwrap();

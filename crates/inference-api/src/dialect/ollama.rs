@@ -711,7 +711,11 @@ pub fn generate_response(response: &ChatResponse) -> Value {
 
 /// Encode a canonical embeddings response as `POST /api/embed`.
 pub fn embed_response(response: &EmbeddingResponse) -> Value {
-    let embeddings: Vec<&Vec<f32>> = response.data.iter().map(|item| &item.embedding).collect();
+    let embeddings: Vec<Vec<f32>> = response
+        .data
+        .iter()
+        .map(|item| item.embedding.as_floats().unwrap_or_default())
+        .collect();
     let (prompt_eval_count, _) = usage_counts(response.usage.as_ref());
     json!({
         "model": response.model,
@@ -725,7 +729,7 @@ pub fn legacy_embedding_response(response: &EmbeddingResponse) -> Value {
     let embedding = response
         .data
         .first()
-        .map(|item| item.embedding.clone())
+        .and_then(|item| item.embedding.as_floats())
         .unwrap_or_default();
     json!({"embedding": embedding})
 }
