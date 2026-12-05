@@ -6,13 +6,18 @@ use topcoat::context::{Cx, context};
 use topcoat::router::content::Form;
 use topcoat::router::error::redirect;
 use topcoat::router::{page, route};
-use topcoat::view::{View, view};
+use topcoat::view::{View, attributes, view};
 use uuid::Uuid;
 
 use crate::manage::service::{Actor, CreateProvider, UpdateProvider};
 use crate::sessions::{oops, require_admin};
-use crate::ui::datetime;
-use crate::ui::{WebApp, page_error};
+use crate::ui::components::{
+    BadgeTone, ButtonSize, ButtonVariant, badge, button, button_variants, card, card_content,
+    card_description, card_header, card_title, page_header, stat_card, table, table_body,
+    table_cell, table_head, table_header, table_row,
+};
+use crate::ui::icons::feather;
+use crate::ui::{WebApp, page_error, relative};
 
 #[derive(Debug, Deserialize)]
 pub struct ProviderForm {
@@ -42,6 +47,26 @@ struct ProviderRow {
     next_state: &'static str,
 }
 
+fn provider_tone(kind: &str) -> BadgeTone {
+    match kind {
+        "openai" => BadgeTone::Info,
+        "anthropic" => BadgeTone::Warning,
+        "ollama" => BadgeTone::Success,
+        "systemone" => BadgeTone::Neutral,
+        _ => BadgeTone::Outline,
+    }
+}
+
+fn provider_label(kind: &str) -> &str {
+    match kind {
+        "openai" => "OpenAI",
+        "anthropic" => "Anthropic",
+        "ollama" => "Ollama",
+        "systemone" => "SystemOne",
+        other => other,
+    }
+}
+
 #[page]
 async fn page(cx: &Cx) -> Result<impl View> {
     let app = context::<WebApp>(cx);
@@ -60,15 +85,48 @@ async fn page(cx: &Cx) -> Result<impl View> {
             next_state: if provider.enabled { "false" } else { "true" },
         });
     }
+    let enabled = providers.iter().filter(|provider| provider.enabled).count();
+    let with_key = providers.iter().filter(|provider| provider.has_key).count();
 
     Ok(view! {
-        <h1 class="page-title">"Providers"</h1>
-        <p class="page-subtitle">"Upstream inference services. API keys are encrypted at rest."</p>
+        page_header(
+            title: "Providers",
+            description: "Upstream inference services. API keys are encrypted at rest.",
+            <a class=(button_variants(ButtonVariant::Primary, ButtonSize::Sm)) href="#add-provider" data-open="add-provider">
+                "Add provider"
+            </a>
+        )
 
-        <section class="card mt-8">
-            <div class="card-body">
-                <h2 class="text-lg font-semibold">"Add a provider"</h2>
-                <form class="mt-4 grid gap-4 sm:grid-cols-2" method="post" action="/providers">
+        <div class="grid gap-4 sm:grid-cols-3">
+            stat_card(label: "Providers", value: providers.len().to_string(), icon: Some(feather::SERVER))
+            stat_card(
+                label: "Enabled",
+                value: enabled.to_string(),
+                icon: Some(feather::ZAP),
+                hint: "Receiving routed traffic"
+            )
+            stat_card(
+                label: "With API key",
+                value: with_key.to_string(),
+                icon: Some(feather::KEY),
+                hint: "Encrypted at rest"
+            )
+        </div>
+
+        <details id="add-provider" class="details-card mt-4 rounded-xl border border-border bg-card">
+            <summary>
+                <div class="min-w-0">
+                    <p class="font-semibold">"Add a provider"</p>
+                    <p class="mt-0.5 text-sm text-muted-foreground">
+                        "OpenAI-compatible, Anthropic, SystemOne or native Ollama."
+                    </p>
+                </div>
+                <span class=(button_variants(ButtonVariant::Outline, ButtonSize::Sm))>
+                    "Expand"
+                </span>
+            </summary>
+            <div class="px-6 py-6">
+                <form class="grid gap-4 sm:grid-cols-2" method="post" action="/providers">
                     <div>
                         <label class="label" for="name">"Name"</label>
                         <input class="input" id="name" name="name" placeholder="rocket-inference" required=(true)>
@@ -95,61 +153,97 @@ async fn page(cx: &Cx) -> Result<impl View> {
                         <input class="input" id="timeout_ms" name="timeout_ms" type="number" min="1">
                     </div>
                     <div class="sm:col-span-2">
-                        <button class="btn btn-primary" type="submit">"Add provider"</button>
+                        button(variant: ButtonVariant::Primary, attrs: attributes! { type="submit" }, "Add provider")
                     </div>
                 </form>
             </div>
-        </section>
+        </details>
 
-        <section class="card mt-8">
-            <div class="card-body">
-                <h2 class="text-lg font-semibold">"Configured providers"</h2>
+        <div class="mt-4">
+            card(
+                card_header(
+                    card_title("Configured providers")
+                    card_description("Traffic is routed to enabled providers through their deployments.")
+                )
                 if providers.is_empty() {
-                    <p class="muted mt-2">"No providers yet."</p>
+                    card_content(
+                        <p class="py-6 text-center text-sm text-muted-foreground">
+                            "No providers yet. Add one above."
+                        </p>
+                    )
                 } else {
-                    <div class="mt-4 overflow-x-auto">
-                        <table class="oc-table w-full text-sm">
-                            <thead>
-                                <tr class="text-left text-muted-foreground">
-                                    <th class="py-2 pr-4">"Name"</th>
-                                    <th class="py-2 pr-4">"Kind"</th>
-                                    <th class="py-2 pr-4">"Base URL"</th>
-                                    <th class="py-2 pr-4">"Key"</th>
-                                    <th class="py-2 pr-4">"Created"</th>
-                                    <th class="py-2 pr-4">"Status"</th>
-                                    <th class="py-2"></th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                for provider in providers {
-                                    <tr class="border-t border-border">
-                                        <td class="py-2 pr-4">(provider.name.clone())</td>
-                                        <td class="py-2 pr-4">(provider.kind.clone())</td>
-                                        <td class="py-2 pr-4 font-mono text-xs">(provider.base_url.clone())</td>
-                                        <td class="py-2 pr-4">
-                                            if provider.has_key { "set" } else { "none" }
-                                        </td>
-                                        <td class="py-2 pr-4 text-muted-foreground">(datetime(provider.created_at))</td>
-                                        <td class="py-2 pr-4">
-                                            if provider.enabled { "enabled" } else { "disabled" }
-                                        </td>
-                                        <td class="py-2 text-right">
-                                            <form method="post" action="/providers/toggle">
-                                                <input type="hidden" name="id" value=(provider.id.to_string())>
-                                                <input type="hidden" name="enabled" value=(provider.next_state)>
-                                                <button class="btn btn-outline" type="submit">
-                                                    if provider.enabled { "Disable" } else { "Enable" }
-                                                </button>
-                                            </form>
-                                        </td>
-                                    </tr>
-                                }
-                            </tbody>
-                        </table>
-                    </div>
+                    table(
+                        table_header(
+                            table_row(
+                                table_head("Provider")
+                                table_head("API root")
+                                table_head("Key")
+                                table_head("Created")
+                                table_head("Status")
+                                table_head(attrs: attributes! { class="text-right" }, "")
+                            )
+                        )
+                        table_body(
+                            for provider in providers {
+                                table_row(
+                                    table_cell(
+                                        <div class="flex flex-col gap-1">
+                                            <span class="font-medium">(provider.name.clone())</span>
+                                            badge(tone: provider_tone(&provider.kind), (provider_label(&provider.kind)))
+                                        </div>
+                                    )
+                                    table_cell(
+                                        <span
+                                            class="block max-w-[20rem] truncate font-mono text-xs text-muted-foreground"
+                                            title=(provider.base_url.clone())
+                                        >
+                                            (provider.base_url.clone())
+                                        </span>
+                                    )
+                                    table_cell(
+                                        if provider.has_key {
+                                            badge(tone: BadgeTone::Outline, "set")
+                                        } else {
+                                            badge(tone: BadgeTone::Neutral, "none")
+                                        }
+                                    )
+                                    table_cell(attrs: attributes! { class="text-muted-foreground" }, (relative(provider.created_at)))
+                                    table_cell(
+                                        if provider.enabled {
+                                            badge(tone: BadgeTone::Success, "enabled")
+                                        } else {
+                                            badge(tone: BadgeTone::Neutral, "disabled")
+                                        }
+                                    )
+                                    table_cell(
+                                        attrs: attributes! { class="text-right" },
+                                        <form method="post" action="/providers/toggle">
+                                            <input type="hidden" name="id" value=(provider.id.to_string())>
+                                            <input type="hidden" name="enabled" value=(provider.next_state)>
+                                            if provider.enabled {
+                                                button(
+                                                    variant: ButtonVariant::Outline,
+                                                    size: ButtonSize::Sm,
+                                                    attrs: attributes! { type="submit" },
+                                                    "Disable"
+                                                )
+                                            } else {
+                                                button(
+                                                    variant: ButtonVariant::Outline,
+                                                    size: ButtonSize::Sm,
+                                                    attrs: attributes! { type="submit" },
+                                                    "Enable"
+                                                )
+                                            }
+                                        </form>
+                                    )
+                                )
+                            }
+                        )
+                    )
                 }
-            </div>
-        </section>
+            )
+        </div>
     })
 }
 

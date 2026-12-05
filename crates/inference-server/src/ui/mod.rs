@@ -1,7 +1,11 @@
 //! Topcoat web UI and the one-listener mount for the axum inference API.
 
 pub mod batches;
+pub mod components;
 pub mod dashboard;
+pub mod fonts;
+pub mod icons;
+pub mod layout;
 pub mod login;
 pub mod models;
 pub mod providers;
@@ -14,14 +18,15 @@ use std::time::Duration;
 
 use axum::Router;
 use topcoat::asset::{Asset, AssetBundle, RouterBuilderAssetExt};
-use topcoat::context::{Cx, context};
+use topcoat::context::Cx;
 use topcoat::cookie::CookieLayer;
+use topcoat::font::RouterBuilderFontExt;
 use topcoat::router::content::Html;
 use topcoat::router::tower::TowerRoute;
-use topcoat::router::{Router as TopcoatRouter, Slot, layout, module_router};
+use topcoat::router::{Router as TopcoatRouter, module_router};
 use topcoat::runtime::RuntimeLayer;
 use topcoat::session::SessionLifetime;
-use topcoat::view::{View, ViewExt, view};
+use topcoat::view::{View, ViewExt};
 use topcoat::{Result, tailwind};
 
 use crate::app::ReloadableEngine;
@@ -29,8 +34,9 @@ use crate::config::Config;
 use crate::crypto::MasterKey;
 use crate::manage::service::ControlPlane;
 use crate::oidc::OidcClient;
-use crate::sessions::{SESSION_LIFETIME_DAYS, current, oops};
+use crate::sessions::{SESSION_LIFETIME_DAYS, oops};
 use crate::store::Store;
+use crate::ui::fonts::GEIST;
 
 pub const STYLESHEET: Asset = tailwind::stylesheet!();
 
@@ -86,6 +92,8 @@ pub fn router_with_assets(
     assets: AssetBundle,
 ) -> TopcoatRouter {
     module_router!()
+        .font(GEIST)
+        .layout(layout::shell)
         .page(dashboard::page)
         .route(login::oidc_start)
         .route(login::oidc_callback)
@@ -126,55 +134,79 @@ pub fn router_with_assets(
         .build()
 }
 
-#[layout("/")]
-async fn shell(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
-    let app = context::<WebApp>(cx);
-    let signed_in = current(cx, &app.store).await?;
-    Ok(view! {
-        <!DOCTYPE html>
-        <html lang="en">
-            <head>
-                <meta charset="utf-8">
-                <meta name="viewport" content="width=device-width, initial-scale=1">
-                <title>"inference-router"</title>
-                topcoat::dev::script()
-                topcoat::runtime::script()
-                <link rel="stylesheet" href=(STYLESHEET)>
-            </head>
-            <body class="min-h-screen bg-background font-sans text-foreground">
-                <div class="mx-auto flex min-h-screen w-full max-w-6xl">
-                    <aside class="w-56 shrink-0 border-r border-border p-4">
-                        <a class="text-lg font-semibold tracking-tight" href="/">"inference-router"</a>
-                        if signed_in.is_some() {
-                            <nav class="mt-6 space-y-1 text-sm">
-                                <a class="block rounded px-2 py-1 hover:bg-card" href="/">"Dashboard"</a>
-                                <a class="block rounded px-2 py-1 hover:bg-card" href="/models">"Models"</a>
-                                <a class="block rounded px-2 py-1 hover:bg-card" href="/providers">"Providers"</a>
-                                <a class="block rounded px-2 py-1 hover:bg-card" href="/tokens">"API tokens"</a>
-                                <a class="block rounded px-2 py-1 hover:bg-card" href="/batches">"Batch jobs"</a>
-                                <a class="block rounded px-2 py-1 hover:bg-card" href="/requests">"Requests"</a>
-                                <a class="block rounded px-2 py-1 hover:bg-card" href="/settings">"Settings"</a>
-                            </nav>
-                        }
-                    </aside>
-                    <div class="flex min-w-0 flex-1 flex-col">
-                        <header class="flex items-center justify-between border-b border-border px-6 py-4">
-                            <p class="text-sm text-muted-foreground">"Inference API: " <code class="font-mono">"/v1"</code></p>
-                            if let Some(user) = &signed_in {
-                                <div class="flex items-center gap-3 text-sm">
-                                    <span class="text-muted-foreground">(user.email.clone())</span>
-                                    <form method="post" action="/logout">
-                                        <button class="btn btn-outline" type="submit">"Sign out"</button>
-                                    </form>
-                                </div>
-                            }
-                        </header>
-                        <main class="flex-1 px-6 py-8">(slot)</main>
-                    </div>
-                </div>
-            </body>
-        </html>
-    })
+/// Format a timestamp for tables.
+pub fn datetime(value: time::OffsetDateTime) -> String {
+    value
+        .format(&time::format_description::well_known::Rfc3339)
+        .map(|formatted| formatted.replace('T', " ").chars().take(19).collect())
+        .unwrap_or_default()
+}
+
+/// Format a timestamp as a short relative age.
+pub fn relative(value: time::OffsetDateTime) -> String {
+    let seconds = (time::OffsetDateTime::now_utc() - value)
+        .whole_seconds()
+        .max(0);
+    if seconds < 45 {
+        "just now".to_string()
+    } else if seconds < 90 {
+        "1m ago".to_string()
+    } else if seconds < 3600 {
+        format!("{}m ago", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("{}h ago", seconds / 3600)
+    } else {
+        format!("{}d ago", seconds / 86_400)
+    }
+}
+
+/// Format an integer with thousands separators.
+pub fn thousands(value: i64) -> String {
+    let digits = value.abs().to_string();
+    let mut formatted = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, character) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            formatted.push(',');
+        }
+        formatted.push(character);
+    }
+    if value < 0 {
+        format!("-{formatted}")
+    } else {
+        formatted
+    }
+}
+
+/// Format a large integer compactly (`3.24M`, `12.4k`).
+pub fn compact(value: i64) -> String {
+    let value = value as f64;
+    if value >= 1_000_000_000.0 {
+        format!("{:.2}B", value / 1_000_000_000.0)
+    } else if value >= 1_000_000.0 {
+        format!("{:.2}M", value / 1_000_000.0)
+    } else if value >= 10_000.0 {
+        format!("{:.1}k", value / 1_000.0)
+    } else {
+        format!("{}", value as i64)
+    }
+}
+
+/// Format a monetary amount with enough precision to stay useful.
+pub fn money(value: f64) -> String {
+    if value != 0.0 && value.abs() < 1.0 {
+        format!("${value:.4}")
+    } else {
+        format!("${value:.2}")
+    }
+}
+
+/// Format a duration in milliseconds.
+pub fn millis(value: i64) -> String {
+    if value >= 1000 {
+        format!("{:.1}s", value as f64 / 1000.0)
+    } else {
+        format!("{value}ms")
+    }
 }
 
 /// Render a view into an HTML response for a `#[route]` handler.
@@ -192,23 +224,6 @@ pub async fn audit(
 ) {
     if let Err(error) = store.audit(actor, action, target, None).await {
         tracing::warn!(%error, "could not write audit log");
-    }
-}
-
-/// Format a timestamp for tables.
-pub fn datetime(value: time::OffsetDateTime) -> String {
-    value
-        .format(&time::format_description::well_known::Rfc3339)
-        .map(|formatted| formatted.replace('T', " ").chars().take(19).collect())
-        .unwrap_or_default()
-}
-
-/// Format a duration in milliseconds.
-pub fn millis(value: i64) -> String {
-    if value >= 1000 {
-        format!("{:.1}s", value as f64 / 1000.0)
-    } else {
-        format!("{value}ms")
     }
 }
 

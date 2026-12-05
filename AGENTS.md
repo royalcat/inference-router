@@ -95,6 +95,10 @@ crates/inference-server/
   src/mcp/               rmcp Streamable HTTP server, tools, resource metadata
   src/observer.rs        request logs + usage buckets
   src/ui/                Topcoat pages, layout, audit helper
+  src/ui/components.rs   shared cards, buttons, badges, stats, tables, empty states
+  src/ui/layout.rs       app shell, sidebar/header, theme + copy/confirm scripts
+  src/ui/icons.rs        feather icon constants (staged by build.rs)
+  src/ui/fonts.rs        bundled Geist font (Fontsource)
 docs/                    architecture, compatibility, ADRs
 ```
 
@@ -264,12 +268,38 @@ canonical `ToolCall`s with synthesized IDs. A 200 response containing an
 
 - Topcoat 0.12 owns pages, sessions, cookies and assets. The axum inference
   router is mounted with `TowerRoute`.
+- UI style: `styles.css` holds a neutral, refinery-inspired token set (light
+  `:root`, dark `.dark`). Dark is the default; `layout.rs` applies the stored
+  choice before first paint and the sidebar/mobile menu toggle persists it under
+  `inference-router-theme`. Use tokens (`bg-card`, `text-muted-foreground`,
+  `border-border`, `bg-sidebar`, ...), never raw colors, in markup.
+- Shared UI pieces live in `src/ui/components.rs` (`card`, `page_header`,
+  `stat_card`, `badge`, `button`, `table*`, `empty_state`, `progress`). Pages
+  should use these instead of the old `oc-table`/`btn btn-*`/`page-title`
+  classes. `src/ui/layout.rs` owns the sidebar, header, theme toggle and auth
+  shell; admin-only nav entries are hidden for non-admins.
+- Icons come from the staged feather set (`src/ui/icons.rs`); the `<script>`
+  block in `layout.rs` provides delegated `data-copy`, `data-confirm`, `data-open`
+  (opens a target `<details>`), mobile-menu outside-click and toast behaviour.
+  Do not add inline `onclick` handlers for those.
+- Topcoat features `icon-iconify` and `font-fontsource` are enabled. `build.rs`
+  stages feather; `topcoat asset bundle` also downloads the bundled Geist faces.
+  The first build therefore needs network access.
 - Explicit `#[route(GET "/...")]` and `#[page("/")]` paths are **not** discovered
   by `module_router!()`; register them in `ui::router_with_assets`.
+- A `#[layout("/")]` declared in a submodule resolves to that module's URL
+  prefix (for example `/layout`), not `/`. `ui::router_with_assets` registers
+  `layout::shell` explicitly with `.layout(layout::shell)`.
+- `topcoat::font::link` needs the font route and resolver registered on the
+  router; `router_with_assets` calls `.font(GEIST)` for that. Adding a second
+  font means adding another `.font(...)` call.
 - `#[page]` returns `View`; `#[route]` returns `IntoResponse`. Use
   `render_html` for a view from a route, or return `Result<()>` for a redirect.
 - Topcoat assets must be staged next to the binary:
   `topcoat asset bundle --package inference-server`.
+- The dashboard's top-model bars use the existing `usage_summary` call; there is
+  no charting dependency. `ui/mod.rs` holds `relative`, `thousands`, `compact`
+  and `money` formatting helpers.
 - UI management actions audit to `audit_log`; provider/model/token writes go
   through `ControlPlane`, the same path as REST and MCP.
 - Management tokens are created on the Settings page or with

@@ -6,16 +6,22 @@ use serde::Deserialize;
 use time::OffsetDateTime;
 use topcoat::Result;
 use topcoat::context::{Cx, context};
+use topcoat::icon;
 use topcoat::router::content::{Form, Html};
 use topcoat::router::error::redirect;
 use topcoat::router::{page, route};
-use topcoat::view::{View, view};
+use topcoat::view::{View, attributes, view};
 
 use crate::manage::service::Actor;
 use crate::sessions::{oops, require};
 use crate::tokens::{LOG_MODE_METADATA, TokenRecord, TokenStore};
-use crate::ui::datetime;
-use crate::ui::{WebApp, render_html};
+use crate::ui::components::{
+    BadgeTone, ButtonSize, ButtonVariant, badge, button, button_variants, card, card_content,
+    card_description, card_header, card_title, page_header, run_status_tone, stat_card, table,
+    table_body, table_cell, table_head, table_header, table_row,
+};
+use crate::ui::icons::feather;
+use crate::ui::{WebApp, compact, money, relative, render_html, thousands};
 
 struct TokenRow {
     record: TokenRecord,
@@ -38,6 +44,15 @@ pub struct CreateTokenForm {
 #[derive(Debug, Deserialize)]
 pub struct RevokeTokenForm {
     id: uuid::Uuid,
+}
+
+fn log_mode_tone(log_mode: &str) -> BadgeTone {
+    match log_mode {
+        "off" => BadgeTone::Neutral,
+        "metadata" => BadgeTone::Info,
+        "bodies" => BadgeTone::Warning,
+        _ => BadgeTone::Outline,
+    }
 }
 
 #[page]
@@ -133,28 +148,81 @@ async fn render(cx: &Cx, created: Option<String>, error: Option<String>) -> Resu
         })
         .collect();
     let now = OffsetDateTime::now_utc();
+    let active = tokens
+        .iter()
+        .filter(|token| {
+            token.record.revoked_at.is_none()
+                && !token
+                    .record
+                    .expires_at
+                    .is_some_and(|expires| expires <= now)
+        })
+        .count();
+    let requests: i64 = tokens.iter().map(|token| token.requests).sum();
+    let total_tokens: i64 = tokens.iter().map(|token| token.tokens).sum();
+    let cost: f64 = tokens.iter().map(|token| token.cost).sum();
 
     Ok(view! {
-        <h1 class="page-title">"API tokens"</h1>
-        <p class="page-subtitle">"Tokens authenticate the inference API. Each token has its own logging policy and usage."</p>
+        page_header(
+            title: "API tokens",
+            description: "Tokens authenticate the inference API. Each token has its own logging policy and usage.",
+            <a class=(button_variants(ButtonVariant::Primary, ButtonSize::Sm)) href="#create-token" data-open="create-token">
+                "Create token"
+            </a>
+        )
 
         if let Some(error) = error {
-            <div class="mt-4 rounded-md border border-destructive px-3 py-2 text-sm text-destructive">(error)</div>
+            <div class="mb-4 rounded-lg border border-destructive/40 bg-destructive/5 px-4 py-3 text-sm text-destructive">
+                (error)
+            </div>
         }
         if let Some(created) = created {
-            <section class="card mt-6 border-2 border-primary/40">
-                <div class="card-body">
-                    <h2 class="text-lg font-semibold">"Token created"</h2>
-                    <p class="muted mt-1">"Copy it now; it will not be shown again."</p>
-                    <pre class="mt-3 overflow-x-auto rounded bg-background p-3 font-mono text-sm">(created)</pre>
+            <section class="mb-4 rounded-xl border border-primary/40 bg-primary/5 p-6">
+                <div class="flex items-start gap-3">
+                    <span class="flex size-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                        icon::icon(data: feather::KEY, attrs: attributes! { class="size-4" })
+                    </span>
+                    <div class="min-w-0 flex-1">
+                        <h2 class="font-semibold">"Token created"</h2>
+                        <p class="mt-1 text-sm text-muted-foreground">
+                            "Copy it now; it will not be shown again."
+                        </p>
+                        <div class="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center">
+                            <code class="code-block min-w-0 flex-1">(created.clone())</code>
+                            button(
+                                variant: ButtonVariant::Outline,
+                                size: ButtonSize::Sm,
+                                attrs: attributes! { type="button" data-copy=(created) },
+                                icon::icon(data: feather::COPY, attrs: attributes! { class="size-3.5" })
+                                "Copy"
+                            )
+                        </div>
+                    </div>
                 </div>
             </section>
         }
 
-        <section class="card mt-8">
-            <div class="card-body">
-                <h2 class="text-lg font-semibold">"Create a token"</h2>
-                <form class="mt-4 grid gap-4 sm:grid-cols-2" method="post" action="/tokens">
+        <div class="grid grid-cols-2 gap-4 xl:grid-cols-4">
+            stat_card(label: "Active tokens", value: active.to_string(), icon: Some(feather::KEY), hint: "Usable credentials")
+            stat_card(label: "Requests", value: thousands(requests), icon: Some(feather::ACTIVITY), hint: "Across all tokens")
+            stat_card(label: "Tokens", value: compact(total_tokens), icon: Some(feather::ZAP), hint: "Prompt and completion")
+            stat_card(label: "Cost", value: money(cost), icon: Some(feather::DOLLAR_SIGN), hint: "Recorded spend")
+        </div>
+
+        <details id="create-token" class="details-card mt-4 rounded-xl border border-border bg-card">
+            <summary>
+                <div class="min-w-0">
+                    <p class="font-semibold">"Create an API token"</p>
+                    <p class="mt-0.5 text-sm text-muted-foreground">
+                        "Choose its logging policy, model access and lifetime."
+                    </p>
+                </div>
+                <span class=(button_variants(ButtonVariant::Outline, ButtonSize::Sm))>
+                    "Expand"
+                </span>
+            </summary>
+            <div class="px-6 py-6">
+                <form class="grid gap-4 sm:grid-cols-2" method="post" action="/tokens">
                     <div>
                         <label class="label" for="name">"Name"</label>
                         <input class="input" id="name" name="name" placeholder="laptop" required=(true)>
@@ -168,79 +236,106 @@ async fn render(cx: &Cx, created: Option<String>, error: Option<String>) -> Resu
                         </select>
                     </div>
                     <div>
-                        <label class="label" for="allowed_models">"Allowed models (comma separated, empty = all)"</label>
+                        <label class="label" for="allowed_models">"Allowed models"</label>
                         <input class="input" id="allowed_models" name="allowed_models" placeholder="gemma-2, qwen3">
+                        <p class="hint">"Comma separated. Empty allows every model."</p>
                     </div>
                     <div>
-                        <label class="label" for="expires_days">"Expires in days (empty = never)"</label>
-                        <input class="input" id="expires_days" name="expires_days" type="number" min="1">
+                        <label class="label" for="expires_days">"Expires in days"</label>
+                        <input class="input" id="expires_days" name="expires_days" type="number" min="1" placeholder="never">
+                        <p class="hint">"Empty means the token never expires."</p>
                     </div>
                     <div class="sm:col-span-2">
-                        <button class="btn btn-primary" type="submit">"Create token"</button>
+                        button(variant: ButtonVariant::Primary, attrs: attributes! { type="submit" }, "Create token")
                     </div>
                 </form>
             </div>
-        </section>
+        </details>
 
-        <section class="card mt-8">
-            <div class="card-body">
-                <h2 class="text-lg font-semibold">"Tokens"</h2>
+        <div class="mt-4">
+            card(
+                card_header(
+                    card_title("Tokens")
+                    card_description("Prefixes identify a token; the secret is only shown when it is created.")
+                )
                 if tokens.is_empty() {
-                    <p class="muted mt-2">"No tokens yet."</p>
+                    card_content(
+                        <p class="py-6 text-center text-sm text-muted-foreground">
+                            "No tokens yet. Create one above."
+                        </p>
+                    )
                 } else {
-                    <div class="mt-4 overflow-x-auto">
-                        <table class="oc-table w-full text-sm">
-                            <thead>
-                                <tr class="text-left text-muted-foreground">
-                                    <th class="py-2 pr-4">"Name"</th>
-                                    <th class="py-2 pr-4">"Prefix"</th>
-                                    <th class="py-2 pr-4">"Logging"</th>
-                                    <th class="py-2 pr-4">"Created"</th>
-                                    <th class="py-2 pr-4">"Last used"</th>
-                                    <th class="py-2 pr-4">"Requests"</th>
-                                    <th class="py-2 pr-4">"Tokens"</th>
-                                    <th class="py-2 pr-4">"Cost"</th>
-                                    <th class="py-2 pr-4">"Status"</th>
-                                    <th class="py-2"></th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                for token in tokens {
-                                    <tr class="border-t border-border">
-                                        <td class="py-2 pr-4">(token.record.name.clone())</td>
-                                        <td class="py-2 pr-4 font-mono">(token.record.prefix.clone())</td>
-                                        <td class="py-2 pr-4">(token.record.log_mode.clone())</td>
-                                        <td class="py-2 pr-4 text-muted-foreground">(datetime(token.record.created_at))</td>
-                                        <td class="py-2 pr-4 text-muted-foreground">
-                                            (token.record.last_used_at.map(datetime).unwrap_or_else(|| "never".to_string()))
-                                        </td>
-                                        <td class="py-2 pr-4">(token.requests)</td>
-                                        <td class="py-2 pr-4">(token.tokens)</td>
-                                        <td class="py-2 pr-4">(format!("${:.4}", token.cost))</td>
-                                        <td class="py-2 pr-4">
-                                            if token.record.revoked_at.is_some() {
-                                                "revoked"
-                                            } else if token.record.expires_at.is_some_and(|expires| expires <= now) {
-                                                "expired"
-                                            } else {
-                                                "active"
-                                            }
-                                        </td>
-                                        <td class="py-2 text-right">
-                                            if token.record.revoked_at.is_none() {
-                                                <form method="post" action="/tokens/revoke">
-                                                    <input type="hidden" name="id" value=(token.record.id.to_string())>
-                                                    <button class="btn btn-outline" type="submit">"Revoke"</button>
-                                                </form>
-                                            }
-                                        </td>
-                                    </tr>
-                                }
-                            </tbody>
-                        </table>
-                    </div>
+                    table(
+                        table_header(
+                            table_row(
+                                table_head("Token")
+                                table_head("Logging")
+                                table_head("Usage")
+                                table_head("Last used")
+                                table_head("Status")
+                                table_head(attrs: attributes! { class="text-right" }, "")
+                            )
+                        )
+                        table_body(
+                            for token in tokens {
+                                table_row(
+                                    table_cell(
+                                        <div class="flex flex-col gap-0.5">
+                                            <span class="font-medium">(token.record.name.clone())</span>
+                                            <span class="font-mono text-xs text-muted-foreground">(token.record.prefix.clone())</span>
+                                        </div>
+                                    )
+                                    table_cell(
+                                        badge(
+                                            tone: log_mode_tone(&token.record.log_mode),
+                                            (&token.record.log_mode)
+                                        )
+                                    )
+                                    table_cell(
+                                        <div class="flex flex-col gap-0.5 text-xs">
+                                            <span class="tabular-nums">(format!("{} requests", thousands(token.requests)))</span>
+                                            <span class="text-muted-foreground tabular-nums">
+                                                (format!("{} tokens · {}", compact(token.tokens), money(token.cost)))
+                                            </span>
+                                        </div>
+                                    )
+                                    table_cell(
+                                        attrs: attributes! { class="text-muted-foreground" },
+                                        (token.record.last_used_at.map(relative).unwrap_or_else(|| "never".to_string()))
+                                    )
+                                    table_cell(
+                                        if token.record.revoked_at.is_some() {
+                                            badge(tone: run_status_tone("revoked"), "revoked")
+                                        } else if token.record.expires_at.is_some_and(|expires| expires <= now) {
+                                            badge(tone: run_status_tone("expired"), "expired")
+                                        } else {
+                                            badge(tone: run_status_tone("active"), "active")
+                                        }
+                                    )
+                                    table_cell(
+                                        attrs: attributes! { class="text-right" },
+                                        if token.record.revoked_at.is_none() {
+                                            <form
+                                                method="post"
+                                                action="/tokens/revoke"
+                                                data-confirm="Revoke this token? Requests using it will start failing."
+                                            >
+                                                <input type="hidden" name="id" value=(token.record.id.to_string())>
+                                                button(
+                                                    variant: ButtonVariant::Outline,
+                                                    size: ButtonSize::Sm,
+                                                    attrs: attributes! { type="submit" },
+                                                    "Revoke"
+                                                )
+                                            </form>
+                                        }
+                                    )
+                                )
+                            }
+                        )
+                    )
                 }
-            </div>
-        </section>
+            )
+        </div>
     })
 }

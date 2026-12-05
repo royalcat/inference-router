@@ -6,14 +6,20 @@ use topcoat::context::{Cx, context};
 use topcoat::router::content::Form;
 use topcoat::router::error::redirect;
 use topcoat::router::{page, route};
-use topcoat::view::{View, view};
+use topcoat::view::{View, attributes, view};
 use uuid::Uuid;
 
 use inference_api::types::Capabilities;
 
 use crate::manage::service::{Actor, CreateDeployment, CreateModel};
 use crate::sessions::{oops, require_admin};
-use crate::ui::{WebApp, page_error};
+use crate::ui::components::{
+    BadgeTone, ButtonSize, ButtonVariant, badge, button, button_variants, card, card_content,
+    card_description, card_header, card_title, page_header, stat_card, table, table_body,
+    table_cell, table_head, table_header, table_row,
+};
+use crate::ui::icons::feather;
+use crate::ui::{WebApp, page_error, thousands};
 
 #[derive(Debug, Deserialize)]
 pub struct ModelForm {
@@ -78,7 +84,7 @@ struct ModelRow {
     id: String,
     name: String,
     context_length: Option<i32>,
-    capabilities: Capabilities,
+    labels: Vec<&'static str>,
     enabled: bool,
     deployments: i64,
 }
@@ -124,11 +130,13 @@ async fn page(cx: &Cx) -> Result<impl View> {
     let model_records = app.store.list_models().await.map_err(oops)?;
     let mut models = Vec::with_capacity(model_records.len());
     for model in model_records {
+        let capabilities: Capabilities =
+            serde_json::from_value(model.capabilities).unwrap_or_default();
         models.push(ModelRow {
+            labels: capability_names(&capabilities),
             id: model.id.clone(),
             name: model.name,
             context_length: model.context_length,
-            capabilities: serde_json::from_value(model.capabilities).unwrap_or_default(),
             enabled: model.enabled,
             deployments: *deployment_counts.get(&model.id).unwrap_or(&0),
         });
@@ -146,13 +154,42 @@ async fn page(cx: &Cx) -> Result<impl View> {
         .collect::<Vec<_>>();
 
     Ok(view! {
-        <h1 class="page-title">"Models"</h1>
-        <p class="page-subtitle">"A virtual model is the name clients call; deployments are where it runs."</p>
+        page_header(
+            title: "Models",
+            description: "A virtual model is the name clients call; deployments are where it runs.",
+            <a class=(button_variants(ButtonVariant::Outline, ButtonSize::Sm)) href="#add-model" data-open="add-model">
+                "Add model"
+            </a>
+            <a class=(button_variants(ButtonVariant::Primary, ButtonSize::Sm)) href="#add-deployment" data-open="add-deployment">
+                "Add deployment"
+            </a>
+        )
 
-        <section class="card mt-8">
-            <div class="card-body">
-                <h2 class="text-lg font-semibold">"Add a virtual model"</h2>
-                <form class="mt-4 grid gap-4 sm:grid-cols-2" method="post" action="/models">
+        <div class="grid gap-4 sm:grid-cols-3">
+            stat_card(label: "Virtual models", value: models.len().to_string(), icon: Some(feather::BOX))
+            stat_card(label: "Deployments", value: deployments.len().to_string(), icon: Some(feather::LAYERS))
+            stat_card(
+                label: "Enabled providers",
+                value: providers.len().to_string(),
+                icon: Some(feather::SERVER),
+                hint: "Available for new deployments"
+            )
+        </div>
+
+        <details id="add-model" class="details-card mt-4 rounded-xl border border-border bg-card">
+            <summary>
+                <div class="min-w-0">
+                    <p class="font-semibold">"Add a virtual model"</p>
+                    <p class="mt-0.5 text-sm text-muted-foreground">
+                        "The public model id clients call, with its capability set."
+                    </p>
+                </div>
+                <span class=(button_variants(ButtonVariant::Outline, ButtonSize::Sm))>
+                    "Expand"
+                </span>
+            </summary>
+            <div class="px-6 py-6">
+                <form class="grid gap-4 sm:grid-cols-2" method="post" action="/models">
                     <div>
                         <label class="label" for="id">"Public model id"</label>
                         <input class="input" id="id" name="id" placeholder="rocket/gemma-2" required=(true)>
@@ -168,72 +205,116 @@ async fn page(cx: &Cx) -> Result<impl View> {
                     <div class="sm:col-span-2">
                         <p class="label">"Capabilities"</p>
                         <div class="grid gap-2 sm:grid-cols-3">
-                            <label><input type="checkbox" name="chat" checked=(true)> " chat"</label>
-                            <label><input type="checkbox" name="streaming" checked=(true)> " streaming"</label>
-                            <label><input type="checkbox" name="embeddings"> " embeddings"</label>
-                            <label><input type="checkbox" name="decisions"> " decisions"</label>
-                            <label><input type="checkbox" name="tools"> " tools"</label>
-                            <label><input type="checkbox" name="vision"> " vision"</label>
-                            <label><input type="checkbox" name="video"> " video"</label>
-                            <label><input type="checkbox" name="audio"> " audio"</label>
-                            <label><input type="checkbox" name="json_mode"> " JSON mode"</label>
-                            <label><input type="checkbox" name="reasoning"> " reasoning"</label>
+                            <label class="flex items-center gap-2 text-sm"><input class="checkbox" type="checkbox" name="chat" checked=(true)> "chat"</label>
+                            <label class="flex items-center gap-2 text-sm"><input class="checkbox" type="checkbox" name="streaming" checked=(true)> "streaming"</label>
+                            <label class="flex items-center gap-2 text-sm"><input class="checkbox" type="checkbox" name="embeddings"> "embeddings"</label>
+                            <label class="flex items-center gap-2 text-sm"><input class="checkbox" type="checkbox" name="decisions"> "decisions"</label>
+                            <label class="flex items-center gap-2 text-sm"><input class="checkbox" type="checkbox" name="tools"> "tools"</label>
+                            <label class="flex items-center gap-2 text-sm"><input class="checkbox" type="checkbox" name="vision"> "vision"</label>
+                            <label class="flex items-center gap-2 text-sm"><input class="checkbox" type="checkbox" name="video"> "video"</label>
+                            <label class="flex items-center gap-2 text-sm"><input class="checkbox" type="checkbox" name="audio"> "audio"</label>
+                            <label class="flex items-center gap-2 text-sm"><input class="checkbox" type="checkbox" name="json_mode"> "JSON mode"</label>
+                            <label class="flex items-center gap-2 text-sm"><input class="checkbox" type="checkbox" name="reasoning"> "reasoning"</label>
                         </div>
                     </div>
                     <div class="sm:col-span-2">
-                        <button class="btn btn-primary" type="submit">"Add model"</button>
+                        button(variant: ButtonVariant::Primary, attrs: attributes! { type="submit" }, "Add model")
                     </div>
                 </form>
             </div>
-        </section>
+        </details>
 
-        <section class="card mt-8">
-            <div class="card-body">
-                <h2 class="text-lg font-semibold">"Virtual models"</h2>
+        <div class="mt-4">
+            card(
+                card_header(
+                    card_title("Virtual models")
+                    card_description("Public ids, context windows, capabilities and deployment counts.")
+                )
                 if models.is_empty() {
-                    <p class="muted mt-2">"No models yet."</p>
+                    card_content(
+                        <p class="py-6 text-center text-sm text-muted-foreground">
+                            "No virtual models yet. Add one above."
+                        </p>
+                    )
                 } else {
-                    <div class="mt-4 overflow-x-auto">
-                        <table class="oc-table w-full text-sm">
-                            <thead>
-                                <tr class="text-left text-muted-foreground">
-                                    <th class="py-2 pr-4">"Id"</th>
-                                    <th class="py-2 pr-4">"Name"</th>
-                                    <th class="py-2 pr-4">"Context"</th>
-                                    <th class="py-2 pr-4">"Capabilities"</th>
-                                    <th class="py-2 pr-4">"Deployments"</th>
-                                    <th class="py-2">"Status"</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                for model in models {
-                                    <tr class="border-t border-border">
-                                        <td class="py-2 pr-4 font-mono">(model.id.clone())</td>
-                                        <td class="py-2 pr-4">(model.name.clone())</td>
-                                        <td class="py-2 pr-4">
-                                            (model.context_length.map(|value| value.to_string()).unwrap_or_else(|| "-".to_string()))
-                                        </td>
-                                        <td class="py-2 pr-4 text-xs">(capability_list(&model.capabilities))</td>
-                                        <td class="py-2 pr-4">(model.deployments)</td>
-                                        <td class="py-2">
-                                            if model.enabled { "enabled" } else { "disabled" }
-                                        </td>
-                                    </tr>
-                                }
-                            </tbody>
-                        </table>
-                    </div>
+                    table(
+                        table_header(
+                            table_row(
+                                table_head("Model")
+                                table_head(attrs: attributes! { class="text-right" }, "Context")
+                                table_head("Capabilities")
+                                table_head(attrs: attributes! { class="text-right" }, "Deployments")
+                                table_head("Status")
+                            )
+                        )
+                        table_body(
+                            for model in models {
+                                table_row(
+                                    table_cell(
+                                        <div class="flex flex-col gap-0.5">
+                                            <span class="font-mono text-xs">(model.id.clone())</span>
+                                            <span class="text-xs text-muted-foreground">(model.name.clone())</span>
+                                        </div>
+                                    )
+                                    table_cell(
+                                        attrs: attributes! { class="text-right tabular-nums" },
+                                        (model.context_length.map(|value| thousands(value as i64)).unwrap_or_else(|| "-".to_string()))
+                                    )
+                                    table_cell(
+                                        if model.labels.is_empty() {
+                                            <span class="text-xs text-muted-foreground">"-"</span>
+                                        } else {
+                                            <div class="flex max-w-xs flex-wrap gap-1">
+                                                for capability in model.labels.iter().take(4) {
+                                                    badge(tone: BadgeTone::Outline, (capability))
+                                                }
+                                                if model.labels.len() > 4 {
+                                                    badge(
+                                                        tone: BadgeTone::Neutral,
+                                                        (format!("+{}", model.labels.len() - 4))
+                                                    )
+                                                }
+                                            </div>
+                                        }
+                                    )
+                                    table_cell(
+                                        attrs: attributes! { class="text-right tabular-nums" },
+                                        (model.deployments)
+                                    )
+                                    table_cell(
+                                        if model.enabled {
+                                            badge(tone: BadgeTone::Success, "enabled")
+                                        } else {
+                                            badge(tone: BadgeTone::Neutral, "disabled")
+                                        }
+                                    )
+                                )
+                            }
+                        )
+                    )
                 }
-            </div>
-        </section>
+            )
+        </div>
 
-        <section class="card mt-8">
-            <div class="card-body">
-                <h2 class="text-lg font-semibold">"Add a deployment"</h2>
+        <details id="add-deployment" class="details-card mt-4 rounded-xl border border-border bg-card">
+            <summary>
+                <div class="min-w-0">
+                    <p class="font-semibold">"Add a deployment"</p>
+                    <p class="mt-0.5 text-sm text-muted-foreground">
+                        "Route a virtual model to a provider and upstream model."
+                    </p>
+                </div>
+                <span class=(button_variants(ButtonVariant::Outline, ButtonSize::Sm))>
+                    "Expand"
+                </span>
+            </summary>
+            <div class="px-6 py-6">
                 if model_choices.is_empty() || providers.is_empty() {
-                    <p class="muted mt-2">"Create a virtual model and an enabled provider first."</p>
+                    <p class="text-sm text-muted-foreground">
+                        "Create a virtual model and an enabled provider first."
+                    </p>
                 } else {
-                    <form class="mt-4 grid gap-4 sm:grid-cols-2" method="post" action="/models/deployments">
+                    <form class="grid gap-4 sm:grid-cols-2" method="post" action="/models/deployments">
                         <div>
                             <label class="label" for="model_id">"Virtual model"</label>
                             <select class="input" id="model_id" name="model_id">
@@ -267,63 +348,73 @@ async fn page(cx: &Cx) -> Result<impl View> {
                         <div class="sm:col-span-2">
                             <p class="label">"Deployment capabilities"</p>
                             <div class="grid gap-2 sm:grid-cols-3">
-                                <label><input type="checkbox" name="chat" checked=(true)> " chat"</label>
-                                <label><input type="checkbox" name="streaming" checked=(true)> " streaming"</label>
-                                <label><input type="checkbox" name="embeddings"> " embeddings"</label>
-                                <label><input type="checkbox" name="decisions"> " decisions"</label>
-                                <label><input type="checkbox" name="tools"> " tools"</label>
-                                <label><input type="checkbox" name="vision"> " vision"</label>
-                                <label><input type="checkbox" name="video"> " video"</label>
-                                <label><input type="checkbox" name="audio"> " audio"</label>
-                                <label><input type="checkbox" name="json_mode"> " JSON mode"</label>
-                                <label><input type="checkbox" name="reasoning"> " reasoning"</label>
+                                <label class="flex items-center gap-2 text-sm"><input class="checkbox" type="checkbox" name="chat" checked=(true)> "chat"</label>
+                                <label class="flex items-center gap-2 text-sm"><input class="checkbox" type="checkbox" name="streaming" checked=(true)> "streaming"</label>
+                                <label class="flex items-center gap-2 text-sm"><input class="checkbox" type="checkbox" name="embeddings"> "embeddings"</label>
+                                <label class="flex items-center gap-2 text-sm"><input class="checkbox" type="checkbox" name="decisions"> "decisions"</label>
+                                <label class="flex items-center gap-2 text-sm"><input class="checkbox" type="checkbox" name="tools"> "tools"</label>
+                                <label class="flex items-center gap-2 text-sm"><input class="checkbox" type="checkbox" name="vision"> "vision"</label>
+                                <label class="flex items-center gap-2 text-sm"><input class="checkbox" type="checkbox" name="video"> "video"</label>
+                                <label class="flex items-center gap-2 text-sm"><input class="checkbox" type="checkbox" name="audio"> "audio"</label>
+                                <label class="flex items-center gap-2 text-sm"><input class="checkbox" type="checkbox" name="json_mode"> "JSON mode"</label>
+                                <label class="flex items-center gap-2 text-sm"><input class="checkbox" type="checkbox" name="reasoning"> "reasoning"</label>
                             </div>
                         </div>
                         <div class="sm:col-span-2">
-                            <button class="btn btn-primary" type="submit">"Add deployment"</button>
+                            button(variant: ButtonVariant::Primary, attrs: attributes! { type="submit" }, "Add deployment")
                         </div>
                     </form>
                 }
             </div>
-        </section>
+        </details>
 
-        <section class="card mt-8">
-            <div class="card-body">
-                <h2 class="text-lg font-semibold">"Deployments"</h2>
+        <div class="mt-4">
+            card(
+                card_header(
+                    card_title("Deployments")
+                    card_description("Where each virtual model runs and how traffic is balanced.")
+                )
                 if deployments.is_empty() {
-                    <p class="muted mt-2">"No deployments yet."</p>
+                    card_content(
+                        <p class="py-6 text-center text-sm text-muted-foreground">
+                            "No deployments yet. Add one above."
+                        </p>
+                    )
                 } else {
-                    <div class="mt-4 overflow-x-auto">
-                        <table class="oc-table w-full text-sm">
-                            <thead>
-                                <tr class="text-left text-muted-foreground">
-                                    <th class="py-2 pr-4">"Model"</th>
-                                    <th class="py-2 pr-4">"Provider"</th>
-                                    <th class="py-2 pr-4">"Upstream"</th>
-                                    <th class="py-2 pr-4">"Priority"</th>
-                                    <th class="py-2 pr-4">"Weight"</th>
-                                    <th class="py-2">"Status"</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                                for deployment in deployments {
-                                    <tr class="border-t border-border">
-                                        <td class="py-2 pr-4 font-mono">(deployment.model_id.clone())</td>
-                                        <td class="py-2 pr-4">(deployment.provider.clone())</td>
-                                        <td class="py-2 pr-4 font-mono">(deployment.upstream_model.clone())</td>
-                                        <td class="py-2 pr-4">(deployment.priority)</td>
-                                        <td class="py-2 pr-4">(deployment.weight)</td>
-                                        <td class="py-2">
-                                            if deployment.enabled { "enabled" } else { "disabled" }
-                                        </td>
-                                    </tr>
-                                }
-                            </tbody>
-                        </table>
-                    </div>
+                    table(
+                        table_header(
+                            table_row(
+                                table_head("Model")
+                                table_head("Provider")
+                                table_head("Upstream")
+                                table_head(attrs: attributes! { class="text-right" }, "Priority / weight")
+                                table_head("Status")
+                            )
+                        )
+                        table_body(
+                            for deployment in deployments {
+                                table_row(
+                                    table_cell(<span class="font-mono text-xs">(deployment.model_id.clone())</span>)
+                                    table_cell((deployment.provider.clone()))
+                                    table_cell(<span class="font-mono text-xs">(deployment.upstream_model.clone())</span>)
+                                    table_cell(
+                                        attrs: attributes! { class="text-right tabular-nums" },
+                                        (format!("{} / {}", deployment.priority, deployment.weight))
+                                    )
+                                    table_cell(
+                                        if deployment.enabled {
+                                            badge(tone: BadgeTone::Success, "enabled")
+                                        } else {
+                                            badge(tone: BadgeTone::Neutral, "disabled")
+                                        }
+                                    )
+                                )
+                            }
+                        )
+                    )
                 }
-            </div>
-        </section>
+            )
+        </div>
     })
 }
 
@@ -437,37 +528,23 @@ fn capabilities_from(
     }
 }
 
-fn capability_list(capabilities: &Capabilities) -> String {
-    let mut values = Vec::new();
-    if capabilities.chat {
-        values.push("chat");
+fn capability_names(capabilities: &Capabilities) -> Vec<&'static str> {
+    let mut names = Vec::new();
+    for (enabled, name) in [
+        (capabilities.chat, "chat"),
+        (capabilities.streaming, "streaming"),
+        (capabilities.embeddings, "embeddings"),
+        (capabilities.decisions, "decisions"),
+        (capabilities.tools, "tools"),
+        (capabilities.vision, "vision"),
+        (capabilities.video, "video"),
+        (capabilities.audio, "audio"),
+        (capabilities.json_mode, "json"),
+        (capabilities.reasoning, "reasoning"),
+    ] {
+        if enabled {
+            names.push(name);
+        }
     }
-    if capabilities.streaming {
-        values.push("streaming");
-    }
-    if capabilities.embeddings {
-        values.push("embeddings");
-    }
-    if capabilities.decisions {
-        values.push("decisions");
-    }
-    if capabilities.tools {
-        values.push("tools");
-    }
-    if capabilities.vision {
-        values.push("vision");
-    }
-    if capabilities.video {
-        values.push("video");
-    }
-    if capabilities.audio {
-        values.push("audio");
-    }
-    if capabilities.json_mode {
-        values.push("json");
-    }
-    if capabilities.reasoning {
-        values.push("reasoning");
-    }
-    values.join(", ")
+    names
 }

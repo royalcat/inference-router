@@ -39,7 +39,7 @@ url = "2"
 uuid.workspace = true
 
 [build-dependencies]
-topcoat = { version = "0.12.1", default-features = false, features = ["tailwind"] }
+topcoat = { version = "0.12.1", default-features = false, features = ["tailwind", "icon-iconify"] }
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }
