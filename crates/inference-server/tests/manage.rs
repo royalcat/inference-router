@@ -61,6 +61,9 @@ fn config(database_url: &str) -> Arc<Config> {
         mcp_enabled: true,
         mcp_allowed_hosts: vec!["localhost".to_string()],
         mcp_allowed_origins: Vec::new(),
+        request_timeout_secs: None,
+        stream_idle_timeout_secs: None,
+        max_body_bytes: None,
     })
 }
 

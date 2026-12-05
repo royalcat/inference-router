@@ -211,6 +211,10 @@ See `.env.example`. Important variables:
 - `INFERENCE_PUBLIC_URL` — base URL used by bootstrap links.
 - `INFERENCE_ADMIN_EMAILS` — comma-separated bootstrap admins.
 - `INFERENCE_OIDC_*` — issuer, client id, client secret and callback URL.
+- `INFERENCE_REQUEST_TIMEOUT_SECS` — request timeout (default 600, `0` disables).
+- `INFERENCE_STREAM_IDLE_TIMEOUT_SECS` — stream idle timeout (default 300,
+  `0` disables).
+- `INFERENCE_MAX_BODY_BYTES` — request body cap (default 32 MiB).
 
 Topcoat assets must be staged next to the binary:
 

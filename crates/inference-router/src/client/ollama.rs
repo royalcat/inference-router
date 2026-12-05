@@ -501,6 +501,10 @@ fn embedding_input(input: &EmbeddingInput) -> Result<Value, ApiError> {
             ApiError::invalid_request("ollama provider does not support token id embedding inputs")
                 .with_param("input"),
         ),
+        EmbeddingInput::Content(_) => Err(ApiError::invalid_request(
+            "ollama provider does not support multimodal embedding inputs",
+        )
+        .with_param("input")),
     }
 }
 

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use inference_server::app::build_api;
+use inference_server::app::build_api_with_limits;
 use inference_server::config::Config;
 use inference_server::crypto::MasterKey;
 use inference_server::db::Db;
@@ -58,7 +58,8 @@ async fn main() -> anyhow::Result<()> {
     db.migrate().await?;
     let master_key = MasterKey::new(config.master_key);
     let store = db.store();
-    let (api, engine, inference) = build_api(store.clone(), &master_key).await?;
+    let (api, engine, inference) =
+        build_api_with_limits(store.clone(), &master_key, config.limits()).await?;
     inference_server::batch::spawn_worker(store.clone(), inference);
     let oidc = config
         .oidc

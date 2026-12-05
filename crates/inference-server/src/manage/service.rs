@@ -1233,10 +1233,15 @@ fn validate_base_url(value: &str) -> Result<String, ManageError> {
     Ok(value.to_string())
 }
 
+/// Upper bound for a provider/deployment timeout: 24 hours. Long local
+/// inference calls (multi-minute prefills, batched decisions, video
+/// embeddings) need more than the old 10-minute cap.
+const MAX_TIMEOUT_MS: i32 = 86_400_000;
+
 fn validate_timeout(value: Option<i32>) -> Result<Option<i32>, ManageError> {
     match value {
-        Some(value) if !(1..=600_000).contains(&value) => Err(ManageError::invalid(
-            "timeout_ms must be between 1 and 600000",
+        Some(value) if !(1..=MAX_TIMEOUT_MS).contains(&value) => Err(ManageError::invalid(
+            "timeout_ms must be between 1 and 86400000",
         )),
         other => Ok(other),
     }

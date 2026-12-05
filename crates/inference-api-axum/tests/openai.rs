@@ -130,6 +130,30 @@ async fn embeddings_return_vectors() {
 }
 
 #[tokio::test]
+async fn multimodal_embedding_inputs_are_accepted() {
+    let response = app()
+        .oneshot(post(
+            "/v1/embeddings",
+            json!({
+                "model": "test-model",
+                "input": [{
+                    "content": [
+                        {"type": "text", "text": "a photo"},
+                        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}}
+                    ]
+                }],
+                "dimensions": 768,
+                "encoding_format": "float"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value = json_body(response).await;
+    assert_eq!(value["data"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn decisions_return_systemone_shape() {
     let response = app()
         .oneshot(post(

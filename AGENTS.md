@@ -203,6 +203,9 @@ INFERENCE_MANAGE_ENABLED=true
 INFERENCE_MCP_ENABLED=true
 INFERENCE_MCP_ALLOWED_HOSTS=host:port,...    # optional Host allowlist
 INFERENCE_MCP_ALLOWED_ORIGINS=https://...    # optional browser origins
+INFERENCE_REQUEST_TIMEOUT_SECS=600           # 0 disables
+INFERENCE_STREAM_IDLE_TIMEOUT_SECS=300       # 0 disables
+INFERENCE_MAX_BODY_BYTES=33554432
 RUST_LOG=info,sqlx=warn
 ```
 

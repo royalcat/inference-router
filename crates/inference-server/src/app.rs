@@ -5,7 +5,7 @@ use axum::Router;
 use axum::http::HeaderMap;
 use inference_api::engine::{CallContext, ChatStream, Engine};
 use inference_api::error::ApiError;
-use inference_api::service::InferenceService;
+use inference_api::service::{InferenceService, Limits};
 use inference_api::types::{
     Capabilities, ChatRequest, DecisionRequest, DecisionResponse, EmbeddingRequest,
     EmbeddingResponse, ModelCard,
@@ -117,13 +117,24 @@ impl Engine for ReloadableEngine {
     }
 }
 
-/// Build the inference API router backed by the selected database.
+/// Build the inference API router backed by the selected database, with the
+/// library's default execution limits.
 pub async fn build_api(
     store: Arc<dyn Store>,
     master_key: &MasterKey,
 ) -> Result<(Router, Arc<ReloadableEngine>, InferenceService), ApiError> {
+    build_api_with_limits(store, master_key, Limits::default()).await
+}
+
+/// Build the inference API router backed by the selected database.
+pub async fn build_api_with_limits(
+    store: Arc<dyn Store>,
+    master_key: &MasterKey,
+    limits: Limits,
+) -> Result<(Router, Arc<ReloadableEngine>, InferenceService), ApiError> {
     let engine = ReloadableEngine::load(store.clone(), master_key.clone()).await?;
     let service = InferenceService::new(engine.clone() as Arc<dyn Engine>)
+        .with_limits(limits)
         .with_observer(Arc::new(DbObserver::new(store.clone())));
     let state = ApiState::new(service.clone())
         .with_authenticator(Arc::new(DbAuthenticator::new(store.clone())))

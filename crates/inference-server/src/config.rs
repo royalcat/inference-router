@@ -1,7 +1,9 @@
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use inference_api::service::Limits;
 use rand::Rng;
 
 #[derive(Debug, thiserror::Error)]
@@ -37,6 +39,14 @@ pub struct Config {
     pub mcp_enabled: bool,
     pub mcp_allowed_hosts: Vec<String>,
     pub mcp_allowed_origins: Vec<String>,
+    /// `INFERENCE_REQUEST_TIMEOUT_SECS`; `None` keeps the library default,
+    /// `Some(0)` disables the limit.
+    pub request_timeout_secs: Option<u64>,
+    /// `INFERENCE_STREAM_IDLE_TIMEOUT_SECS`; `None` keeps the library default,
+    /// `Some(0)` disables the limit.
+    pub stream_idle_timeout_secs: Option<u64>,
+    /// `INFERENCE_MAX_BODY_BYTES`; `None` keeps the library default.
+    pub max_body_bytes: Option<usize>,
 }
 
 impl Config {
@@ -101,6 +111,16 @@ impl Config {
         let mcp_enabled = bool_env("INFERENCE_MCP_ENABLED", true);
         let mcp_allowed_hosts = list_env("INFERENCE_MCP_ALLOWED_HOSTS");
         let mcp_allowed_origins = list_env("INFERENCE_MCP_ALLOWED_ORIGINS");
+        let request_timeout_secs = number_env("INFERENCE_REQUEST_TIMEOUT_SECS")?;
+        let stream_idle_timeout_secs = number_env("INFERENCE_STREAM_IDLE_TIMEOUT_SECS")?;
+        let max_body_bytes = number_env("INFERENCE_MAX_BODY_BYTES")?
+            .map(|value| {
+                usize::try_from(value).map_err(|_| ConfigError::Invalid {
+                    name: "INFERENCE_MAX_BODY_BYTES",
+                    message: "value does not fit in usize".to_string(),
+                })
+            })
+            .transpose()?;
         Ok(Self {
             database_url,
             db_backend,
@@ -113,7 +133,27 @@ impl Config {
             mcp_enabled,
             mcp_allowed_hosts,
             mcp_allowed_origins,
+            request_timeout_secs,
+            stream_idle_timeout_secs,
+            max_body_bytes,
         })
+    }
+
+    /// Execution limits for the inference service.
+    ///
+    /// Unset variables keep the library defaults (600 s request, 300 s stream
+    /// idle, 32 MiB body); `0` disables a timeout.
+    pub fn limits(&self) -> Limits {
+        let defaults = Limits::default();
+        Limits {
+            max_body_bytes: self.max_body_bytes.unwrap_or(defaults.max_body_bytes),
+            max_batch_items: defaults.max_batch_items,
+            request_timeout: timeout(self.request_timeout_secs, defaults.request_timeout),
+            stream_idle_timeout: timeout(
+                self.stream_idle_timeout_secs,
+                defaults.stream_idle_timeout,
+            ),
+        }
     }
 
     pub fn database_kind(&self) -> &str {
@@ -173,4 +213,55 @@ fn list_env(name: &'static str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn number_env(name: &'static str) -> Result<Option<u64>, ConfigError> {
+    optional(name)
+        .map(|value| {
+            value.parse::<u64>().map_err(|error| ConfigError::Invalid {
+                name,
+                message: format!("expected a whole number of seconds or bytes: {error}"),
+            })
+        })
+        .transpose()
+}
+
+/// `None` keeps the default, `Some(0)` disables the limit.
+fn timeout(value: Option<u64>, default: Option<Duration>) -> Option<Duration> {
+    match value {
+        Some(0) => None,
+        Some(secs) => Some(Duration::from_secs(secs)),
+        None => default,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unset_timeouts_keep_library_defaults() {
+        let defaults = Limits::default();
+        assert_eq!(
+            timeout(None, defaults.request_timeout),
+            defaults.request_timeout
+        );
+        assert_eq!(
+            timeout(None, defaults.stream_idle_timeout),
+            defaults.stream_idle_timeout
+        );
+    }
+
+    #[test]
+    fn zero_disables_a_timeout() {
+        assert_eq!(timeout(Some(0), Some(Duration::from_secs(600))), None);
+    }
+
+    #[test]
+    fn positive_values_override_the_default() {
+        assert_eq!(
+            timeout(Some(1800), Some(Duration::from_secs(600))),
+            Some(Duration::from_secs(1800))
+        );
+    }
 }
