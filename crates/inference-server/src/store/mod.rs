@@ -303,6 +303,7 @@ pub struct RecentRequestRecord {
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct RequestLogRow {
+    pub id: Uuid,
     pub created_at: OffsetDateTime,
     pub model: String,
     pub operation: String,
@@ -312,6 +313,14 @@ pub struct RequestLogRow {
     pub latency_ms: i32,
     pub first_token_ms: Option<i32>,
     pub error_message: Option<String>,
+    pub has_bodies: bool,
+}
+
+/// A request log with the display fields that live outside `request_logs`.
+#[derive(Debug, Clone)]
+pub struct RequestLogDetail {
+    pub record: RequestLogRecord,
+    pub token_prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -440,6 +449,12 @@ pub trait Store: Send + Sync {
     async fn get_token(&self, user_id: Uuid, token_id: Uuid)
     -> StoreResult<Option<ApiTokenRecord>>;
     async fn list_tokens(&self, user_id: Uuid) -> StoreResult<Vec<ApiTokenRecord>>;
+    async fn set_token_log_mode(
+        &self,
+        user_id: Uuid,
+        token_id: Uuid,
+        log_mode: &str,
+    ) -> StoreResult<()>;
     async fn revoke_token(&self, user_id: Uuid, token_id: Uuid) -> StoreResult<()>;
     async fn token_usage(&self, user_id: Uuid) -> StoreResult<Vec<TokenUsageRecord>>;
     async fn token_effective(
@@ -488,7 +503,8 @@ pub trait Store: Send + Sync {
     async fn add_usage(&self, record: &UsageRecord) -> StoreResult<()>;
     async fn dashboard_stats(&self) -> StoreResult<DashboardStats>;
     async fn recent_requests(&self, limit: i64) -> StoreResult<Vec<RecentRequestRecord>>;
-    async fn request_logs(&self, limit: i64) -> StoreResult<Vec<RequestLogRow>>;
+    async fn request_logs(&self, user_id: Uuid, limit: i64) -> StoreResult<Vec<RequestLogRow>>;
+    async fn request_log(&self, id: Uuid) -> StoreResult<Option<RequestLogDetail>>;
     async fn request_logs_filtered(
         &self,
         filter: &RequestLogFilter,

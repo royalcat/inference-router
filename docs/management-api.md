@@ -32,11 +32,15 @@ All paths are relative to `/manage/v1`.
 | Providers | `GET/POST /providers`, `GET/PATCH/DELETE /providers/{id}` |
 | Models | `GET/POST /models`, `GET/PATCH/DELETE /models/{*id}` |
 | Deployments | `GET/POST /deployments`, `GET/PATCH/DELETE /deployments/{id}` |
-| API tokens | `GET/POST /tokens`, `POST /tokens/{id}/revoke` |
+| API tokens | `GET/POST /tokens`, `PATCH /tokens/{id}`, `POST /tokens/{id}/revoke` |
 | Management tokens | `GET/POST /management-tokens`, `POST /management-tokens/{id}/revoke` |
 | Users | `GET /users`, `PATCH /users/{id}` |
 | Observability | `GET /requests`, `GET /usage`, `GET /audit` |
 | Batches | `GET /batches`, `GET /batches/{id}`, `POST /batches/{id}/cancel` |
+
+`PATCH /tokens/{id}` currently accepts `log_mode` (`off`, `metadata` or
+`bodies`); the change applies to subsequent requests and leaves existing logs
+in place.
 
 Model ids may contain `/`; percent-encode the id (`rocket%2Fgemma`) or use the
 wildcard path as-is. List endpoints accept `limit` and `offset` (maximum 200).
@@ -107,7 +111,7 @@ get_status, reload_catalog
 list_providers, create_provider, update_provider, delete_provider
 list_models, create_model, update_model, delete_model
 list_deployments, create_deployment, update_deployment, delete_deployment
-list_api_tokens, create_api_token, revoke_api_token
+list_api_tokens, create_api_token, set_api_token_logging, revoke_api_token
 list_management_tokens
 list_users, update_user
 list_requests, get_usage, list_audit

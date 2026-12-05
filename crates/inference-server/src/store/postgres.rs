@@ -8,9 +8,9 @@ use super::{
     ApiTokenRecord, AuditRecord, BatchCounts, BatchFileRecord, BatchItemRecord, BatchJobRecord,
     BatchOutputItem, ClaimedBatchItem, CurrentUserRecord, DashboardStats, DeploymentRecord,
     ManagedRequestRow, ManagementTokenAuthRecord, ManagementTokenRecord, ModelRecord,
-    OidcStateRecord, ProviderRecord, RecentRequestRecord, RequestLogFilter, RequestLogRecord,
-    RequestLogRow, Store, StoreError, StoreResult, TokenAuthRecord, TokenUsageRecord, UsageGroup,
-    UsageRecord, UsageSummaryRecord, UserRecord,
+    OidcStateRecord, ProviderRecord, RecentRequestRecord, RequestLogDetail, RequestLogFilter,
+    RequestLogRecord, RequestLogRow, Store, StoreError, StoreResult, TokenAuthRecord,
+    TokenUsageRecord, UsageGroup, UsageRecord, UsageSummaryRecord, UserRecord,
 };
 
 pub struct PostgresStore {
@@ -302,6 +302,21 @@ impl Store for PostgresStore {
         .bind(user_id)
         .fetch_all(&self.pool)
         .await?)
+    }
+
+    async fn set_token_log_mode(
+        &self,
+        user_id: Uuid,
+        token_id: Uuid,
+        log_mode: &str,
+    ) -> StoreResult<()> {
+        sqlx::query("update api_tokens set log_mode = $3 where id = $1 and user_id = $2")
+            .bind(token_id)
+            .bind(user_id)
+            .bind(log_mode)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     async fn revoke_token(&self, user_id: Uuid, token_id: Uuid) -> StoreResult<()> {
@@ -740,16 +755,65 @@ impl Store for PostgresStore {
         .await?)
     }
 
-    async fn request_logs(&self, limit: i64) -> StoreResult<Vec<RequestLogRow>> {
+    async fn request_logs(&self, user_id: Uuid, limit: i64) -> StoreResult<Vec<RequestLogRow>> {
         Ok(sqlx::query_as(
-            r#"select l.created_at,l.model,l.operation,l.status,t.prefix as token_prefix,
-                      l.total_tokens,l.latency_ms,l.first_token_ms,l.error_message
+            r#"select l.id,l.created_at,l.model,l.operation,l.status,t.prefix as token_prefix,
+                      l.total_tokens,l.latency_ms,l.first_token_ms,l.error_message,
+                      (l.request_body is not null or l.response_body is not null) as has_bodies
                from request_logs l left join api_tokens t on t.id = l.token_id
-               order by l.created_at desc limit $1"#,
+               where l.user_id = $1
+               order by l.created_at desc, l.id desc limit $2"#,
         )
+        .bind(user_id)
         .bind(limit)
         .fetch_all(&self.pool)
         .await?)
+    }
+
+    async fn request_log(&self, id: Uuid) -> StoreResult<Option<RequestLogDetail>> {
+        let row = sqlx::query(
+            r#"select l.id,l.request_id,l.user_id,l.token_id,l.model,l.provider,l.deployment_id,
+                      l.operation,l.status,l.error_kind,l.error_message,
+                      l.latency_ms::bigint as latency_ms,
+                      l.first_token_ms::bigint as first_token_ms,
+                      l.prompt_tokens,l.completion_tokens,l.total_tokens,
+                      l.cost::float8 as cost,l.cancelled,l.request_body,l.response_body,
+                      l.created_at,t.prefix as token_prefix
+               from request_logs l left join api_tokens t on t.id = l.token_id
+               where l.id = $1"#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|row| {
+            Ok(RequestLogDetail {
+                record: RequestLogRecord {
+                    id: row.try_get("id")?,
+                    request_id: row.try_get("request_id")?,
+                    user_id: row.try_get("user_id")?,
+                    token_id: row.try_get("token_id")?,
+                    model: row.try_get("model")?,
+                    provider: row.try_get("provider")?,
+                    deployment_id: row.try_get("deployment_id")?,
+                    operation: row.try_get("operation")?,
+                    status: row.try_get("status")?,
+                    error_kind: row.try_get("error_kind")?,
+                    error_message: row.try_get("error_message")?,
+                    latency_ms: row.try_get("latency_ms")?,
+                    first_token_ms: row.try_get("first_token_ms")?,
+                    prompt_tokens: row.try_get("prompt_tokens")?,
+                    completion_tokens: row.try_get("completion_tokens")?,
+                    total_tokens: row.try_get("total_tokens")?,
+                    cost: row.try_get("cost")?,
+                    cancelled: row.try_get("cancelled")?,
+                    request_body: row.try_get("request_body")?,
+                    response_body: row.try_get("response_body")?,
+                    created_at: row.try_get("created_at")?,
+                },
+                token_prefix: row.try_get("token_prefix")?,
+            })
+        })
+        .transpose()
     }
 
     async fn request_logs_filtered(

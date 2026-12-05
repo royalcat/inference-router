@@ -196,6 +196,13 @@ struct TokenIdInput {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+struct TokenLoggingInput {
+    id: Uuid,
+    log_mode: String,
+    user_id: Option<Uuid>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct UserUpdateInput {
     id: Uuid,
     role: Option<String>,
@@ -638,6 +645,31 @@ impl RouterHandler {
             .await
             .map_err(tool_error)?;
         ok(json!({"revoked": true}))
+    }
+
+    #[tool(
+        name = "set_api_token_logging",
+        description = "Change a token's request logging mode: off, metadata or bodies.",
+        annotations(destructive_hint = false, idempotent_hint = true)
+    )]
+    async fn set_api_token_logging(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(input): Parameters<TokenLoggingInput>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let auth = auth_from_context(&context)?;
+        auth.require_write().map_err(tool_error)?;
+        let applied = self
+            .control
+            .update_api_token_logging(
+                Actor::mcp(auth.user_id),
+                input.user_id.unwrap_or(auth.user_id),
+                input.id,
+                &input.log_mode,
+            )
+            .await
+            .map_err(tool_error)?;
+        ok(applied_value(applied))
     }
 
     #[tool(

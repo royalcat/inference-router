@@ -391,6 +391,101 @@ async fn batch_job_runs_to_completion_and_writes_output() {
 }
 
 #[tokio::test]
+async fn logging_mode_can_be_changed_for_an_existing_token() {
+    let Seed { pool, token: _ } = seed().await;
+    let store: Arc<dyn inference_server::store::Store> = Arc::new(PostgresStore::new(pool.clone()));
+    let master_key = MasterKey::new([11u8; 32]);
+    let (app, _engine, _inference) = build_api(store.clone(), &master_key).await.unwrap();
+    let user_id: Uuid = sqlx::query_scalar("select id from users limit 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let tokens = TokenStore::new(store.clone());
+    let created = tokens
+        .create(
+            user_id,
+            "logging",
+            vec!["*".to_string()],
+            None,
+            "metadata",
+            1.0,
+            None,
+        )
+        .await
+        .unwrap();
+    let token = created.plaintext;
+    let token_id = created.record.id;
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from(
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "ping"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let logs = store.request_logs(user_id, 10).await.unwrap();
+    assert_eq!(logs.len(), 1);
+    assert!(!logs[0].has_bodies);
+    let detail = store.request_log(logs[0].id).await.unwrap().unwrap();
+    assert_eq!(detail.record.token_id, Some(token_id));
+    assert!(detail.record.request_body.is_none());
+
+    let updated = tokens
+        .set_log_mode(user_id, token_id, "bodies")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.log_mode, "bodies");
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from(
+                    json!({
+                        "model": "test-model",
+                        "messages": [{"role": "user", "content": "ping again"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let logs = store.request_logs(user_id, 10).await.unwrap();
+    assert_eq!(logs.len(), 2);
+    assert!(logs[0].has_bodies);
+    let detail = store.request_log(logs[0].id).await.unwrap().unwrap();
+    assert_eq!(
+        detail.record.request_body.as_ref().unwrap()["model"],
+        "test-model"
+    );
+    assert_eq!(
+        detail.record.response_body.as_ref().unwrap()["choices"][0]["message"]["content"],
+        "pong"
+    );
+}
+
+#[tokio::test]
 async fn body_logging_is_opt_in_per_token() {
     let Seed { pool, token: _ } = seed().await;
     let master_key = MasterKey::new([7u8; 32]);

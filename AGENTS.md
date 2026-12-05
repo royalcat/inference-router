@@ -52,7 +52,8 @@ Current implementation status:
   by an OIDC access token or a dedicated `sk-mg-` management token.
 - MCP: stateless Streamable HTTP management server at `/mcp` (rmcp 3.12), with
   OAuth protected-resource metadata and the same admin credentials.
-- Logging: per-token `off` / `metadata` / `bodies`, hourly usage buckets, audit
+- Logging: per-token `off` / `metadata` / `bodies`, editable on the Tokens page
+  or through `PATCH /manage/v1/tokens/{id}` and MCP; hourly usage buckets, audit
   log and structured request logs.
 - License: MIT.
 
@@ -131,7 +132,9 @@ docs/                    architecture, compatibility, ADRs
   capture.
 - `ApiObserver` receives every finished request. The server writes request logs
   and hourly usage buckets there. `log_mode` and `sample_rate` live in
-  `CallContext.attributes`.
+  `CallContext.attributes`. Authentication reads `log_mode` from `api_tokens` on
+  every request, so token logging changes take effect immediately; `off` still
+  records usage buckets, and existing logs are never rewritten.
 - Capabilities are filtered before policy. A video request only reaches a
   deployment that declares `video`; a tools request only reaches a deployment
   that declares `tools`.
@@ -301,7 +304,16 @@ canonical `ToolCall`s with synthesized IDs. A 200 response containing an
   no charting dependency. `ui/mod.rs` holds `relative`, `thousands`, `compact`
   and `money` formatting helpers.
 - UI management actions audit to `audit_log`; provider/model/token writes go
-  through `ControlPlane`, the same path as REST and MCP.
+  through `ControlPlane`, the same path as REST and MCP. This includes changing
+  an existing token's logging mode from the Tokens page.
+- The Tokens page renders a per-row logging selector for active tokens and a
+  badge for revoked/expired ones. `POST /tokens/logging` calls
+  `ControlPlane::update_api_token_logging` and audits `token.logging_updated`.
+- `/requests` always filters by the signed-in user, admins included. Rows link
+  to `GET /requests/{request_id}`, which is owner-only (404 otherwise) and shows
+  metadata plus captured request/response bodies. Global request metadata stays
+  available to admins through `GET /manage/v1/requests`. Do not add an
+  admin-wide request browser to the UI without revisiting this rule.
 - Management tokens are created on the Settings page or with
   `inference-server admin management-token create|list|revoke`. With Turso,
   stop the server before running a write CLI command (exclusive file lock).

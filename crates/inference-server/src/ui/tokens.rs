@@ -10,11 +10,11 @@ use topcoat::icon;
 use topcoat::router::content::{Form, Html};
 use topcoat::router::error::redirect;
 use topcoat::router::{page, route};
-use topcoat::view::{View, attributes, view};
+use topcoat::view::{View, attributes, component, view};
 
 use crate::manage::service::Actor;
 use crate::sessions::{oops, require};
-use crate::tokens::{LOG_MODE_METADATA, TokenRecord, TokenStore};
+use crate::tokens::{LOG_MODE_BODIES, LOG_MODE_METADATA, LOG_MODE_OFF, TokenRecord, TokenStore};
 use crate::ui::components::{
     BadgeTone, ButtonSize, ButtonVariant, badge, button, button_variants, card, card_content,
     card_description, card_header, card_title, page_header, run_status_tone, stat_card, table,
@@ -44,6 +44,49 @@ pub struct CreateTokenForm {
 #[derive(Debug, Deserialize)]
 pub struct RevokeTokenForm {
     id: uuid::Uuid,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LoggingForm {
+    id: uuid::Uuid,
+    log_mode: String,
+}
+
+/// Inline logging selector for an existing token.
+#[component]
+async fn logging_form(cx: &Cx, token_id: uuid::Uuid, log_mode: String) -> Result<impl View> {
+    Ok(view! {
+        <form method="post" action="/tokens/logging" class="flex items-center gap-2">
+            <input type="hidden" name="id" value=(token_id.to_string())>
+            <select
+                class="input h-9 w-44 py-1 text-xs"
+                name="log_mode"
+                aria-label="Request logging"
+            >
+                if log_mode == LOG_MODE_METADATA {
+                    <option value="metadata" selected=(true)>"Metadata"</option>
+                } else {
+                    <option value="metadata">"Metadata"</option>
+                }
+                if log_mode == LOG_MODE_BODIES {
+                    <option value="bodies" selected=(true)>"Metadata + bodies"</option>
+                } else {
+                    <option value="bodies">"Metadata + bodies"</option>
+                }
+                if log_mode == LOG_MODE_OFF {
+                    <option value="off" selected=(true)>"Off"</option>
+                } else {
+                    <option value="off">"Off"</option>
+                }
+            </select>
+            button(
+                variant: ButtonVariant::Outline,
+                size: ButtonSize::Sm,
+                attrs: attributes! { type="submit" },
+                "Save"
+            )
+        </form>
+    })
 }
 
 fn log_mode_tone(log_mode: &str) -> BadgeTone {
@@ -110,6 +153,25 @@ pub async fn create(cx: &Cx, Form(form): Form<CreateTokenForm>) -> Result<Html<S
         }
     };
     render_html(render(cx, Some(created.plaintext), None).await?, cx).await
+}
+
+#[route(POST "/tokens/logging")]
+pub async fn update_logging(cx: &Cx, Form(form): Form<LoggingForm>) -> Result<Html<String>> {
+    let app = context::<WebApp>(cx);
+    let user = require(cx, &app.store).await?;
+    match app
+        .control
+        .update_api_token_logging(
+            Actor::ui(Some(user.user_id)),
+            user.user_id,
+            form.id,
+            &form.log_mode,
+        )
+        .await
+    {
+        Ok(_) => Err(redirect(format!("/tokens#token-{}", form.id)).into()),
+        Err(error) => render_html(render(cx, None, Some(error.message)).await?, cx).await,
+    }
 }
 
 #[route(POST "/tokens/revoke")]
@@ -234,6 +296,7 @@ async fn render(cx: &Cx, created: Option<String>, error: Option<String>) -> Resu
                             <option value="bodies">"Metadata and bodies"</option>
                             <option value="off">"Off"</option>
                         </select>
+                        <p class="hint">"Metadata stores timings and usage; bodies also stores redacted request and response JSON. Changes apply to new requests."</p>
                     </div>
                     <div>
                         <label class="label" for="allowed_models">"Allowed models"</label>
@@ -279,6 +342,7 @@ async fn render(cx: &Cx, created: Option<String>, error: Option<String>) -> Resu
                         table_body(
                             for token in tokens {
                                 table_row(
+                                    attrs: attributes! { id=(format!("token-{}", token.record.id)) },
                                     table_cell(
                                         <div class="flex flex-col gap-0.5">
                                             <span class="font-medium">(token.record.name.clone())</span>
@@ -286,10 +350,19 @@ async fn render(cx: &Cx, created: Option<String>, error: Option<String>) -> Resu
                                         </div>
                                     )
                                     table_cell(
-                                        badge(
-                                            tone: log_mode_tone(&token.record.log_mode),
-                                            (&token.record.log_mode)
-                                        )
+                                        if token.record.revoked_at.is_none()
+                                            && !token.record.expires_at.is_some_and(|expires| expires <= now)
+                                        {
+                                            logging_form(
+                                                token_id: token.record.id,
+                                                log_mode: token.record.log_mode.clone()
+                                            )
+                                        } else {
+                                            badge(
+                                                tone: log_mode_tone(&token.record.log_mode),
+                                                (&token.record.log_mode)
+                                            )
+                                        }
                                     )
                                     table_cell(
                                         <div class="flex flex-col gap-0.5 text-xs">

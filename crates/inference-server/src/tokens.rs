@@ -141,6 +141,26 @@ impl TokenStore {
             .await
             .map_err(store_error)
     }
+
+    /// Update a token's request logging policy. Returns `None` when the token
+    /// does not exist for this user.
+    pub async fn set_log_mode(
+        &self,
+        user_id: Uuid,
+        token_id: Uuid,
+        log_mode: &str,
+    ) -> Result<Option<TokenRecord>, ApiError> {
+        validate_log_mode(log_mode)?;
+        let Some(mut record) = self.get(user_id, token_id).await? else {
+            return Ok(None);
+        };
+        self.store
+            .set_token_log_mode(user_id, token_id, log_mode)
+            .await
+            .map_err(store_error)?;
+        record.log_mode = log_mode.to_string();
+        Ok(Some(record))
+    }
 }
 
 pub fn hash_token(token: &str) -> Vec<u8> {

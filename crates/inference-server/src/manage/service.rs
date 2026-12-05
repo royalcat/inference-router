@@ -21,9 +21,9 @@ use crate::manage::tokens::{
     CreatedManagementToken, ManagementTokenStore, SCOPE_READ, SCOPE_WRITE,
 };
 use crate::store::{
-    AuditRecord, BatchJobRecord, DeploymentRecord, ManagedRequestRow, ManagementTokenRecord,
-    ModelRecord, ProviderRecord, RequestLogFilter, Store, UsageGroup, UsageSummaryRecord,
-    UserRecord,
+    ApiTokenRecord, AuditRecord, BatchJobRecord, DeploymentRecord, ManagedRequestRow,
+    ManagementTokenRecord, ModelRecord, ProviderRecord, RequestLogFilter, Store, UsageGroup,
+    UsageSummaryRecord, UserRecord,
 };
 use crate::tokens::{CreatedToken, TokenStore};
 
@@ -663,6 +663,40 @@ impl ControlPlane {
         )
         .await;
         Ok(())
+    }
+
+    pub async fn update_api_token_logging(
+        &self,
+        actor: Actor,
+        user_id: Uuid,
+        token_id: Uuid,
+        log_mode: &str,
+    ) -> Result<Applied<ApiTokenRecord>, ManageError> {
+        if !LOG_MODES.contains(&log_mode) {
+            return Err(ManageError::invalid(
+                "log_mode must be off, metadata or bodies",
+            ));
+        }
+        let record = self
+            .tokens
+            .set_log_mode(user_id, token_id, log_mode)
+            .await?
+            .ok_or_else(|| ManageError::not_found("token not found"))?;
+        self.audit(
+            actor,
+            "token.logging_updated",
+            Some(&record.name),
+            json!({
+                "user_id": user_id,
+                "token_id": token_id,
+                "log_mode": log_mode,
+            }),
+        )
+        .await;
+        Ok(Applied {
+            value: record,
+            reload_error: None,
+        })
     }
 
     // ------------------------------------------------------------------

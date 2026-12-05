@@ -187,9 +187,74 @@ async fn turso_backend_serves_and_logs_requests() {
     let stats = store.dashboard_stats().await.unwrap();
     assert_eq!(stats.requests, 1);
     assert_eq!(stats.tokens, 7);
-    let logs = store.request_logs(10).await.unwrap();
+    let user_id = store.list_users().await.unwrap()[0].id;
+    let logs = store.request_logs(user_id, 10).await.unwrap();
     assert_eq!(logs.len(), 1);
     assert_eq!(logs[0].model, "turso-model");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn turso_backend_changes_token_logging_mode() {
+    let path = format!("/tmp/opencode/turso-logging-{}.db", Uuid::now_v7().simple());
+    let _ = std::fs::remove_file(&path);
+    let store: Arc<dyn Store> = Arc::new(TursoStore::open(&path).await.unwrap());
+    store.migrate().await.unwrap();
+    let token = seed(&store).await;
+    let user_id = store.list_users().await.unwrap()[0].id;
+    let token_id = store.list_tokens(user_id).await.unwrap()[0].id;
+    let master_key = MasterKey::new([10u8; 32]);
+    let (app, _engine, _inference) = build_api(store.clone(), &master_key).await.unwrap();
+
+    let chat = |app: axum::Router| {
+        let token = token.clone();
+        async move {
+            app.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::from(
+                        json!({
+                            "model": "turso-model",
+                            "messages": [{"role": "user", "content": "ping"}]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    assert_eq!(chat(app.clone()).await.status(), StatusCode::OK);
+    let logs = store.request_logs(user_id, 10).await.unwrap();
+    assert_eq!(logs.len(), 1);
+    assert!(logs[0].has_bodies);
+    let detail = store.request_log(logs[0].id).await.unwrap().unwrap();
+    assert_eq!(detail.record.token_id, Some(token_id));
+    assert!(detail.record.request_body.is_some());
+
+    store
+        .set_token_log_mode(user_id, token_id, "off")
+        .await
+        .unwrap();
+    assert_eq!(chat(app.clone()).await.status(), StatusCode::OK);
+    assert_eq!(store.request_logs(user_id, 10).await.unwrap().len(), 1);
+
+    store
+        .set_token_log_mode(user_id, token_id, "metadata")
+        .await
+        .unwrap();
+    assert_eq!(chat(app).await.status(), StatusCode::OK);
+    let logs = store.request_logs(user_id, 10).await.unwrap();
+    assert_eq!(logs.len(), 2);
+    assert!(!logs[0].has_bodies);
+    let detail = store.request_log(logs[0].id).await.unwrap().unwrap();
+    assert!(detail.record.request_body.is_none());
+
     let _ = std::fs::remove_file(&path);
 }
 

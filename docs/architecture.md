@@ -166,7 +166,10 @@ discovered by `module_router!()`; they are registered in `ui::router_with_assets
 - OIDC authorization code + PKCE; server-side sessions; `SameSite` cookies.
 - API tokens are hashed at rest and shown once.
 - Provider secrets encrypted at rest; never rendered back.
-- Per-token logging modes: `off`, `metadata`, `bodies`.
+- Per-token logging modes: `off`, `metadata`, `bodies`; they can be changed on
+  the Tokens page or through the management API/MCP and apply to new requests.
+  The UI request explorer is owner-scoped and links to a metadata/body detail
+  page when the token captured bodies.
 - Data URLs and long strings are redacted from stored bodies.
 - Body limits, timeouts, capability filtering and token model allowlists.
 - Audit log for admin actions and token lifecycle.

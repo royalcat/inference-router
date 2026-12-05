@@ -12,6 +12,7 @@ use inference_server::manage::tokens::{ManagementTokenStore, SCOPE_READ};
 use inference_server::mcp::{McpState, router as mcp_router};
 use inference_server::store::postgres::PostgresStore;
 use inference_server::store::{Store, UserRecord};
+use inference_server::tokens::TokenStore;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -279,6 +280,34 @@ async fn management_token_auth_and_crud() {
     let inference_id = body["data"]["id"].as_str().unwrap().to_string();
     assert!(inference_token.starts_with("sk-ir-"));
     assert_eq!(body["data"]["name"], "inference");
+
+    let response = f
+        .app
+        .clone()
+        .oneshot(auth_request(
+            "PATCH",
+            &format!("/manage/v1/tokens/{inference_id}"),
+            &f.admin_token,
+            Some(json!({"log_mode": "bodies"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["data"]["log_mode"], "bodies");
+
+    let response = f
+        .app
+        .clone()
+        .oneshot(auth_request(
+            "PATCH",
+            &format!("/manage/v1/tokens/{inference_id}"),
+            &f.admin_token,
+            Some(json!({"log_mode": "invalid"})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
     let response = f
         .app
@@ -561,6 +590,7 @@ async fn mcp_requires_auth_and_lists_tools() {
     assert_eq!(status, StatusCode::OK, "{text}");
     assert!(text.contains("list_providers"), "{text}");
     assert!(text.contains("create_provider"), "{text}");
+    assert!(text.contains("set_api_token_logging"), "{text}");
     assert!(!text.contains("create_management_token"), "{text}");
     assert!(!text.contains("revoke_management_token"), "{text}");
 
@@ -607,6 +637,65 @@ async fn mcp_requires_auth_and_lists_tools() {
     .unwrap();
     assert_eq!(status, StatusCode::OK, "{text}");
     assert!(text.contains("postgres"), "{text}");
+
+    let inference = TokenStore::new(f.store.clone())
+        .create(
+            f.admin_id,
+            "mcp-logging",
+            vec!["*".to_string()],
+            None,
+            "metadata",
+            1.0,
+            None,
+        )
+        .await
+        .unwrap();
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "set_api_token_logging",
+            "arguments": {
+                "id": inference.record.id,
+                "log_mode": "bodies"
+            },
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
+                "io.modelcontextprotocol/clientCapabilities": {}
+            }
+        }
+    });
+    let response = f
+        .mcp
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::ACCEPT, "application/json, text/event-stream")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("host", "localhost")
+                .header("mcp-protocol-version", "2026-07-28")
+                .header("mcp-method", "tools/call")
+                .header("mcp-name", "set_api_token_logging")
+                .header(header::AUTHORIZATION, format!("Bearer {}", f.admin_token))
+                .body(Body::from(call.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let text = String::from_utf8(
+        to_bytes(response.into_body(), 10 * 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("bodies"), "{text}");
 
     let call = json!({
         "jsonrpc": "2.0",

@@ -74,6 +74,7 @@ pub fn router(state: ManageState) -> Router {
                 .delete(delete_deployment),
         )
         .route("/manage/v1/tokens", get(list_tokens).post(create_token))
+        .route("/manage/v1/tokens/{id}", axum::routing::patch(update_token))
         .route("/manage/v1/tokens/{id}/revoke", post(revoke_token))
         .route(
             "/manage/v1/management-tokens",
@@ -395,6 +396,27 @@ async fn revoke_token(
         .revoke_api_token(Actor::api(auth.user_id), user_id, id)
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateTokenRequest {
+    log_mode: String,
+}
+
+async fn update_token(
+    State(state): State<ManageState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<Uuid>,
+    Query(query): Query<UserQuery>,
+    ManageJson(input): ManageJson<UpdateTokenRequest>,
+) -> Result<Json<Value>, ManageError> {
+    auth.require_write()?;
+    let user_id = query.user_id.unwrap_or(auth.user_id);
+    let result = state
+        .control
+        .update_api_token_logging(Actor::api(auth.user_id), user_id, id, &input.log_mode)
+        .await?;
+    Ok(applied(result))
 }
 
 // Management tokens -------------------------------------------------------

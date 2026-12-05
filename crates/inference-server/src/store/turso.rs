@@ -9,9 +9,9 @@ use super::{
     ApiTokenRecord, AuditRecord, BatchCounts, BatchFileRecord, BatchItemRecord, BatchJobRecord,
     BatchOutputItem, ClaimedBatchItem, CurrentUserRecord, DashboardStats, DeploymentRecord,
     ManagedRequestRow, ManagementTokenAuthRecord, ManagementTokenRecord, ModelRecord,
-    OidcStateRecord, ProviderRecord, RecentRequestRecord, RequestLogFilter, RequestLogRecord,
-    RequestLogRow, Store, StoreError, StoreResult, TokenAuthRecord, TokenUsageRecord, UsageGroup,
-    UsageRecord, UsageSummaryRecord, UserRecord,
+    OidcStateRecord, ProviderRecord, RecentRequestRecord, RequestLogDetail, RequestLogFilter,
+    RequestLogRecord, RequestLogRow, Store, StoreError, StoreResult, TokenAuthRecord,
+    TokenUsageRecord, UsageGroup, UsageRecord, UsageSummaryRecord, UserRecord,
 };
 
 pub struct TursoStore {
@@ -537,6 +537,25 @@ impl Store for TursoStore {
             records.push(token_record(&row)?);
         }
         Ok(records)
+    }
+
+    async fn set_token_log_mode(
+        &self,
+        user_id: Uuid,
+        token_id: Uuid,
+        log_mode: &str,
+    ) -> StoreResult<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "update api_tokens set log_mode=?3 where id=?1 and user_id=?2",
+            params![
+                token_id.to_string(),
+                user_id.to_string(),
+                log_mode.to_string()
+            ],
+        )
+        .await?;
+        Ok(())
     }
 
     async fn revoke_token(&self, user_id: Uuid, token_id: Uuid) -> StoreResult<()> {
@@ -1150,32 +1169,82 @@ impl Store for TursoStore {
         Ok(records)
     }
 
-    async fn request_logs(&self, limit: i64) -> StoreResult<Vec<RequestLogRow>> {
+    async fn request_logs(&self, user_id: Uuid, limit: i64) -> StoreResult<Vec<RequestLogRow>> {
         let conn = self.conn()?;
         let mut rows = conn
             .query(
-                r#"select l.created_at,l.model,l.operation,l.status,t.prefix,
-                          l.total_tokens,l.latency_ms,l.first_token_ms,l.error_message
+                r#"select l.id,l.created_at,l.model,l.operation,l.status,t.prefix,
+                          l.total_tokens,l.latency_ms,l.first_token_ms,l.error_message,
+                          case when l.request_body is not null or l.response_body is not null
+                               then 1 else 0 end
                    from request_logs l left join api_tokens t on t.id=l.token_id
-                   order by l.created_at desc limit ?1"#,
-                params![limit],
+                   where l.user_id=?1
+                   order by l.created_at desc, l.id desc limit ?2"#,
+                params![user_id.to_string(), limit],
             )
             .await?;
         let mut records = Vec::new();
         while let Some(row) = rows.next().await? {
             records.push(RequestLogRow {
-                created_at: ts(integer(&row, 0)?)?,
-                model: text(&row, 1)?,
-                operation: text(&row, 2)?,
-                status: integer(&row, 3)? as i32,
-                token_prefix: opt_text(&row, 4)?,
-                total_tokens: integer(&row, 5)? as i32,
-                latency_ms: integer(&row, 6)? as i32,
-                first_token_ms: opt_integer(&row, 7)?.map(|value| value as i32),
-                error_message: opt_text(&row, 8)?,
+                id: uuid(&row, 0)?,
+                created_at: ts(integer(&row, 1)?)?,
+                model: text(&row, 2)?,
+                operation: text(&row, 3)?,
+                status: integer(&row, 4)? as i32,
+                token_prefix: opt_text(&row, 5)?,
+                total_tokens: integer(&row, 6)? as i32,
+                latency_ms: integer(&row, 7)? as i32,
+                first_token_ms: opt_integer(&row, 8)?.map(|value| value as i32),
+                error_message: opt_text(&row, 9)?,
+                has_bodies: integer(&row, 10)? != 0,
             });
         }
         Ok(records)
+    }
+
+    async fn request_log(&self, id: Uuid) -> StoreResult<Option<RequestLogDetail>> {
+        let conn = self.conn()?;
+        let mut rows = conn
+            .query(
+                r#"select l.id,l.request_id,l.user_id,l.token_id,l.model,l.provider,
+                          l.deployment_id,l.operation,l.status,l.error_kind,l.error_message,
+                          l.latency_ms,l.first_token_ms,l.prompt_tokens,l.completion_tokens,
+                          l.total_tokens,l.cost,l.cancelled,l.request_body,l.response_body,
+                          l.created_at,t.prefix
+                   from request_logs l left join api_tokens t on t.id=l.token_id
+                   where l.id=?1"#,
+                params![id.to_string()],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        Ok(Some(RequestLogDetail {
+            record: RequestLogRecord {
+                id: uuid(&row, 0)?,
+                request_id: text(&row, 1)?,
+                user_id: opt_uuid(&row, 2)?,
+                token_id: opt_uuid(&row, 3)?,
+                model: text(&row, 4)?,
+                provider: opt_text(&row, 5)?,
+                deployment_id: opt_uuid(&row, 6)?,
+                operation: text(&row, 7)?,
+                status: integer(&row, 8)? as i32,
+                error_kind: opt_text(&row, 9)?,
+                error_message: opt_text(&row, 10)?,
+                latency_ms: integer(&row, 11)?,
+                first_token_ms: opt_integer(&row, 12)?,
+                prompt_tokens: integer(&row, 13)? as i32,
+                completion_tokens: integer(&row, 14)? as i32,
+                total_tokens: integer(&row, 15)? as i32,
+                cost: opt_real(&row, 16)?,
+                cancelled: integer(&row, 17)? != 0,
+                request_body: opt_json(&row, 18)?,
+                response_body: opt_json(&row, 19)?,
+                created_at: ts(integer(&row, 20)?)?,
+            },
+            token_prefix: opt_text(&row, 21)?,
+        }))
     }
 
     async fn request_logs_filtered(
@@ -1867,6 +1936,17 @@ fn opt_real(row: &Row, index: usize) -> StoreResult<Option<f64>> {
         TursoValue::Null => Ok(None),
         other => Err(StoreError::Invalid(format!("expected real, got {other:?}"))),
     }
+}
+
+fn uuid(row: &Row, index: usize) -> StoreResult<Uuid> {
+    Uuid::parse_str(&text(row, index)?).map_err(|error| StoreError::Invalid(error.to_string()))
+}
+
+fn opt_uuid(row: &Row, index: usize) -> StoreResult<Option<Uuid>> {
+    opt_text(row, index)?
+        .map(|value| Uuid::parse_str(&value))
+        .transpose()
+        .map_err(|error| StoreError::Invalid(error.to_string()))
 }
 
 fn management_token_record(row: &Row) -> StoreResult<ManagementTokenRecord> {
