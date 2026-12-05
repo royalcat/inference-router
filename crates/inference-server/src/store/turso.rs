@@ -2,14 +2,16 @@ use async_trait::async_trait;
 use serde_json::Value;
 use time::OffsetDateTime;
 use turso::transaction::TransactionBehavior;
-use turso::{Builder, Connection, Database, Row, Value as TursoValue, params};
+use turso::{Builder, Connection, Database, Row, Value as TursoValue, params, params_from_iter};
 use uuid::Uuid;
 
 use super::{
-    ApiTokenRecord, BatchCounts, BatchFileRecord, BatchItemRecord, BatchJobRecord, BatchOutputItem,
-    ClaimedBatchItem, CurrentUserRecord, DashboardStats, DeploymentRecord, ModelRecord,
-    OidcStateRecord, ProviderRecord, RecentRequestRecord, RequestLogRecord, RequestLogRow, Store,
-    StoreError, StoreResult, TokenAuthRecord, TokenUsageRecord, UsageRecord, UserRecord,
+    ApiTokenRecord, AuditRecord, BatchCounts, BatchFileRecord, BatchItemRecord, BatchJobRecord,
+    BatchOutputItem, ClaimedBatchItem, CurrentUserRecord, DashboardStats, DeploymentRecord,
+    ManagedRequestRow, ManagementTokenAuthRecord, ManagementTokenRecord, ModelRecord,
+    OidcStateRecord, ProviderRecord, RecentRequestRecord, RequestLogFilter, RequestLogRecord,
+    RequestLogRow, Store, StoreError, StoreResult, TokenAuthRecord, TokenUsageRecord, UsageGroup,
+    UsageRecord, UsageSummaryRecord, UserRecord,
 };
 
 pub struct TursoStore {
@@ -147,6 +149,15 @@ impl Store for TursoStore {
             params![now()],
         )
         .await?;
+        conn.execute_batch(include_str!(
+            "../../migrations/turso/0002_management_tokens.sql"
+        ))
+        .await?;
+        conn.execute(
+            "insert or ignore into schema_migrations (version, applied_at) values (2, ?1)",
+            params![now()],
+        )
+        .await?;
         Ok(())
     }
 
@@ -171,6 +182,55 @@ impl Store for TursoStore {
             created_at: ts(integer(&row, 5)?)?,
             last_login_at: opt_integer(&row, 6)?.map(ts).transpose()?,
         }))
+    }
+
+    async fn user_by_id(&self, id: Uuid) -> StoreResult<Option<UserRecord>> {
+        let conn = self.conn()?;
+        let mut rows = conn
+            .query(
+                "select id,email,name,role,disabled,created_at,last_login_at from users where id = ?1",
+                params![id.to_string()],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        Ok(Some(user_record(&row)?))
+    }
+
+    async fn list_users(&self) -> StoreResult<Vec<UserRecord>> {
+        let conn = self.conn()?;
+        let mut rows = conn
+            .query(
+                "select id,email,name,role,disabled,created_at,last_login_at from users order by email",
+                (),
+            )
+            .await?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next().await? {
+            records.push(user_record(&row)?);
+        }
+        Ok(records)
+    }
+
+    async fn user_by_oidc_link(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> StoreResult<Option<UserRecord>> {
+        let conn = self.conn()?;
+        let mut rows = conn
+            .query(
+                r#"select u.id,u.email,u.name,u.role,u.disabled,u.created_at,u.last_login_at
+                   from users u join oidc_links l on l.user_id=u.id
+                   where l.issuer=?1 and l.subject=?2"#,
+                params![issuer, subject],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        Ok(Some(user_record(&row)?))
     }
 
     async fn user_count(&self) -> StoreResult<i64> {
@@ -548,6 +608,109 @@ impl Store for TursoStore {
         Ok(records)
     }
 
+    async fn insert_management_token(
+        &self,
+        record: &ManagementTokenRecord,
+        hash: &[u8],
+    ) -> StoreResult<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            r#"insert into management_tokens
+               (id,user_id,name,prefix,hash,scopes,expires_at,last_used_at,created_at,revoked_at)
+               values (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)"#,
+            params![
+                record.id.to_string(),
+                record.user_id.to_string(),
+                record.name.clone(),
+                record.prefix.clone(),
+                hash.to_vec(),
+                serde_json::to_string(&record.scopes).unwrap_or_else(|_| "[]".to_string()),
+                record.expires_at.map(|value| value.unix_timestamp()),
+                record.last_used_at.map(|value| value.unix_timestamp()),
+                record.created_at.unix_timestamp(),
+                record.revoked_at.map(|value| value.unix_timestamp())
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn authenticate_management_token(
+        &self,
+        hash: &[u8],
+    ) -> StoreResult<Option<ManagementTokenAuthRecord>> {
+        let conn = self.conn()?;
+        let mut rows = conn
+            .query(
+                r#"select t.id,t.user_id,t.scopes,t.prefix,t.expires_at,t.revoked_at,
+                          u.email,u.role,u.disabled
+                   from management_tokens t join users u on u.id=t.user_id
+                   where t.hash=?1 and t.revoked_at is null
+                     and (t.expires_at is null or t.expires_at>?2) and u.disabled=0"#,
+                params![hash.to_vec(), now()],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        Ok(Some(ManagementTokenAuthRecord {
+            token_id: Uuid::parse_str(&text(&row, 0)?)
+                .map_err(|error| StoreError::Invalid(error.to_string()))?,
+            user_id: Uuid::parse_str(&text(&row, 1)?)
+                .map_err(|error| StoreError::Invalid(error.to_string()))?,
+            scopes: serde_json::from_str(&text(&row, 2)?).unwrap_or_default(),
+            prefix: text(&row, 3)?,
+            expires_at: opt_integer(&row, 4)?.map(ts).transpose()?,
+            revoked_at: opt_integer(&row, 5)?.map(ts).transpose()?,
+            email: text(&row, 6)?,
+            role: text(&row, 7)?,
+            disabled: boolean(&row, 8)?,
+        }))
+    }
+
+    async fn touch_management_token(&self, token_id: Uuid) -> StoreResult<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "update management_tokens set last_used_at=?2 where id=?1",
+            params![token_id.to_string(), now()],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn list_management_tokens(
+        &self,
+        user_id: Option<Uuid>,
+    ) -> StoreResult<Vec<ManagementTokenRecord>> {
+        let conn = self.conn()?;
+        let (sql, args): (&str, Vec<TursoValue>) = match user_id {
+            Some(user_id) => (
+                "select id,user_id,name,prefix,scopes,expires_at,last_used_at,created_at,revoked_at from management_tokens where user_id=?1 order by created_at desc",
+                vec![TursoValue::Text(user_id.to_string())],
+            ),
+            None => (
+                "select id,user_id,name,prefix,scopes,expires_at,last_used_at,created_at,revoked_at from management_tokens order by created_at desc",
+                Vec::new(),
+            ),
+        };
+        let mut rows = conn.query(sql, params_from_iter(args)).await?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next().await? {
+            records.push(management_token_record(&row)?);
+        }
+        Ok(records)
+    }
+
+    async fn revoke_management_token(&self, token_id: Uuid) -> StoreResult<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "update management_tokens set revoked_at=?2 where id=?1 and revoked_at is null",
+            params![token_id.to_string(), now()],
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn list_providers(&self) -> StoreResult<Vec<ProviderRecord>> {
         let conn = self.conn()?;
         let mut rows = conn
@@ -574,6 +737,20 @@ impl Store for TursoStore {
         Ok(records)
     }
 
+    async fn get_provider(&self, id: Uuid) -> StoreResult<Option<ProviderRecord>> {
+        let conn = self.conn()?;
+        let mut rows = conn
+            .query(
+                "select id,name,kind,base_url,api_key_ciphertext,headers,timeout_ms,enabled,created_at from providers where id=?1",
+                params![id.to_string()],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        Ok(Some(provider_record(&row)?))
+    }
+
     async fn insert_provider(&self, record: &ProviderRecord) -> StoreResult<()> {
         let conn = self.conn()?;
         conn.execute(
@@ -591,6 +768,41 @@ impl Store for TursoStore {
             ],
         )
         .await?;
+        Ok(())
+    }
+
+    async fn update_provider(&self, record: &ProviderRecord) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let affected = conn
+            .execute(
+                "update providers set name=?2,kind=?3,base_url=?4,api_key_ciphertext=?5,headers=?6,timeout_ms=?7,enabled=?8,updated_at=?9 where id=?1",
+                params![
+                    record.id.to_string(),
+                    record.name.clone(),
+                    record.kind.clone(),
+                    record.base_url.clone(),
+                    record.api_key_ciphertext.clone(),
+                    json_text(&record.headers)?,
+                    record.timeout_ms,
+                    record.enabled,
+                    now()
+                ],
+            )
+            .await?;
+        if affected == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn delete_provider(&self, id: Uuid) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let affected = conn
+            .execute("delete from providers where id=?1", params![id.to_string()])
+            .await?;
+        if affected == 0 {
+            return Err(StoreError::NotFound);
+        }
         Ok(())
     }
 
@@ -631,6 +843,20 @@ impl Store for TursoStore {
         Ok(records)
     }
 
+    async fn get_model(&self, id: &str) -> StoreResult<Option<ModelRecord>> {
+        let conn = self.conn()?;
+        let mut rows = conn
+            .query(
+                "select id,name,description,context_length,max_completion_tokens,pricing,capabilities,supported_parameters,policy,enabled,created_at from virtual_models where id=?1",
+                params![id],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        Ok(Some(model_record(&row)?))
+    }
+
     async fn insert_model(&self, record: &ModelRecord) -> StoreResult<()> {
         let conn = self.conn()?;
         conn.execute(
@@ -650,6 +876,43 @@ impl Store for TursoStore {
             ],
         )
         .await?;
+        Ok(())
+    }
+
+    async fn update_model(&self, record: &ModelRecord) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let affected = conn
+            .execute(
+                "update virtual_models set name=?2,description=?3,context_length=?4,max_completion_tokens=?5,pricing=?6,capabilities=?7,supported_parameters=?8,policy=?9,enabled=?10,updated_at=?11 where id=?1",
+                params![
+                    record.id.clone(),
+                    record.name.clone(),
+                    record.description.clone(),
+                    record.context_length,
+                    record.max_completion_tokens,
+                    opt_json_text(record.pricing.as_ref())?,
+                    json_text(&record.capabilities)?,
+                    serde_json::to_string(&record.supported_parameters).unwrap_or_else(|_| "[]".to_string()),
+                    json_text(&record.policy)?,
+                    record.enabled,
+                    now()
+                ],
+            )
+            .await?;
+        if affected == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn delete_model(&self, id: &str) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let affected = conn
+            .execute("delete from virtual_models where id=?1", params![id])
+            .await?;
+        if affected == 0 {
+            return Err(StoreError::NotFound);
+        }
         Ok(())
     }
 
@@ -682,6 +945,20 @@ impl Store for TursoStore {
         Ok(records)
     }
 
+    async fn get_deployment(&self, id: Uuid) -> StoreResult<Option<DeploymentRecord>> {
+        let conn = self.conn()?;
+        let mut rows = conn
+            .query(
+                "select id,model_id,provider_id,upstream_model,weight,priority,capabilities,pricing,timeout_ms,enabled,created_at from deployments where id=?1",
+                params![id.to_string()],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        Ok(Some(deployment_record(&row)?))
+    }
+
     async fn insert_deployment(&self, record: &DeploymentRecord) -> StoreResult<()> {
         let conn = self.conn()?;
         conn.execute(
@@ -701,6 +978,46 @@ impl Store for TursoStore {
             ],
         )
         .await?;
+        Ok(())
+    }
+
+    async fn update_deployment(&self, record: &DeploymentRecord) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let affected = conn
+            .execute(
+                "update deployments set model_id=?2,provider_id=?3,upstream_model=?4,weight=?5,priority=?6,capabilities=?7,pricing=?8,timeout_ms=?9,enabled=?10,updated_at=?11 where id=?1",
+                params![
+                    record.id.to_string(),
+                    record.model_id.clone(),
+                    record.provider_id.to_string(),
+                    record.upstream_model.clone(),
+                    record.weight,
+                    record.priority,
+                    json_text(&record.capabilities)?,
+                    opt_json_text(record.pricing.as_ref())?,
+                    record.timeout_ms,
+                    record.enabled,
+                    now()
+                ],
+            )
+            .await?;
+        if affected == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn delete_deployment(&self, id: Uuid) -> StoreResult<()> {
+        let conn = self.conn()?;
+        let affected = conn
+            .execute(
+                "delete from deployments where id=?1",
+                params![id.to_string()],
+            )
+            .await?;
+        if affected == 0 {
+            return Err(StoreError::NotFound);
+        }
         Ok(())
     }
 
@@ -861,25 +1178,137 @@ impl Store for TursoStore {
         Ok(records)
     }
 
+    async fn request_logs_filtered(
+        &self,
+        filter: &RequestLogFilter,
+    ) -> StoreResult<Vec<ManagedRequestRow>> {
+        let conn = self.conn()?;
+        let mut sql = String::from(
+            r#"select l.id,l.request_id,l.model,l.provider,l.operation,l.status,l.error_kind,
+                      l.error_message,l.latency_ms,l.prompt_tokens,l.completion_tokens,
+                      l.total_tokens,l.cost,l.cancelled,l.user_id,l.token_id,
+                      t.prefix as token_prefix,l.created_at
+               from request_logs l left join api_tokens t on t.id=l.token_id
+               where 1=1"#,
+        );
+        let mut args: Vec<TursoValue> = Vec::new();
+        if let Some(model) = &filter.model {
+            sql.push_str(" and l.model=?");
+            args.push(TursoValue::Text(model.clone()));
+        }
+        if let Some(status) = filter.status {
+            sql.push_str(" and l.status=?");
+            args.push(TursoValue::Integer(status as i64));
+        }
+        if let Some(user_id) = filter.user_id {
+            sql.push_str(" and l.user_id=?");
+            args.push(TursoValue::Text(user_id.to_string()));
+        }
+        if let Some(token_id) = filter.token_id {
+            sql.push_str(" and l.token_id=?");
+            args.push(TursoValue::Text(token_id.to_string()));
+        }
+        if let Some(operation) = &filter.operation {
+            sql.push_str(" and l.operation=?");
+            args.push(TursoValue::Text(operation.clone()));
+        }
+        sql.push_str(" order by l.created_at desc, l.id desc limit ? offset ?");
+        args.push(TursoValue::Integer(filter.limit));
+        args.push(TursoValue::Integer(filter.offset));
+        let mut rows = conn.query(&sql, params_from_iter(args)).await?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next().await? {
+            records.push(managed_request_row(&row)?);
+        }
+        Ok(records)
+    }
+
+    async fn usage_summary(
+        &self,
+        since: OffsetDateTime,
+        group: UsageGroup,
+        limit: i64,
+    ) -> StoreResult<Vec<UsageSummaryRecord>> {
+        let key = match group {
+            UsageGroup::Model => "model",
+            UsageGroup::User => "cast(user_id as text)",
+            UsageGroup::Token => "cast(token_id as text)",
+        };
+        let sql = format!(
+            r#"select {key} as key,
+                      coalesce(sum(requests),0) as requests,
+                      coalesce(sum(errors),0) as errors,
+                      coalesce(sum(prompt_tokens),0) as prompt_tokens,
+                      coalesce(sum(completion_tokens),0) as completion_tokens,
+                      coalesce(sum(cost),0) as cost
+               from usage_buckets where bucket>=?1
+               group by {key} order by requests desc limit ?2"#
+        );
+        let conn = self.conn()?;
+        let mut rows = conn
+            .query(&sql, params![since.unix_timestamp(), limit])
+            .await?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next().await? {
+            records.push(UsageSummaryRecord {
+                key: text(&row, 0)?,
+                requests: integer(&row, 1)?,
+                errors: integer(&row, 2)?,
+                prompt_tokens: integer(&row, 3)?,
+                completion_tokens: integer(&row, 4)?,
+                cost: real(&row, 5)?,
+            });
+        }
+        Ok(records)
+    }
+
     async fn audit(
         &self,
         actor: Option<Uuid>,
         action: &str,
         target: Option<&str>,
+        detail: Option<&Value>,
     ) -> StoreResult<()> {
         let conn = self.conn()?;
         conn.execute(
-            "insert into audit_log (id,actor_user_id,action,target,created_at) values (?1,?2,?3,?4,?5)",
+            "insert into audit_log (id,actor_user_id,action,target,detail,created_at) values (?1,?2,?3,?4,?5,?6)",
             params![
                 Uuid::now_v7().to_string(),
                 actor.map(|value| value.to_string()),
                 action,
                 target,
+                opt_json_text(detail)?,
                 now()
             ],
         )
         .await?;
         Ok(())
+    }
+
+    async fn recent_audit(&self, limit: i64, offset: i64) -> StoreResult<Vec<AuditRecord>> {
+        let conn = self.conn()?;
+        let mut rows = conn
+            .query(
+                "select id,actor_user_id,action,target,detail,created_at from audit_log order by created_at desc, id desc limit ?1 offset ?2",
+                params![limit, offset],
+            )
+            .await?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next().await? {
+            records.push(AuditRecord {
+                id: Uuid::parse_str(&text(&row, 0)?)
+                    .map_err(|error| StoreError::Invalid(error.to_string()))?,
+                actor_user_id: opt_text(&row, 1)?
+                    .map(|value| Uuid::parse_str(&value))
+                    .transpose()
+                    .map_err(|error| StoreError::Invalid(error.to_string()))?,
+                action: text(&row, 2)?,
+                target: opt_text(&row, 3)?,
+                detail: opt_json(&row, 4)?,
+                created_at: ts(integer(&row, 5)?)?,
+            });
+        }
+        Ok(records)
     }
 
     async fn insert_batch_file(&self, record: &BatchFileRecord) -> StoreResult<()> {
@@ -1037,11 +1466,60 @@ impl Store for TursoStore {
         Ok(records)
     }
 
+    async fn list_all_batch_jobs(
+        &self,
+        limit: i64,
+        offset: i64,
+    ) -> StoreResult<Vec<BatchJobRecord>> {
+        let conn = self.conn()?;
+        let mut rows = conn
+            .query(
+                r#"select id,user_id,token_id,input_file_id,endpoint,completion_window,status,
+                          output_file_id,error_file_id,request_counts,metadata,cancel_requested,
+                          created_at,started_at,completed_at
+                   from batch_jobs order by created_at desc limit ?1 offset ?2"#,
+                params![limit, offset],
+            )
+            .await?;
+        let mut records = Vec::new();
+        while let Some(row) = rows.next().await? {
+            records.push(batch_job_record(&row)?);
+        }
+        Ok(records)
+    }
+
+    async fn get_batch_job_any(&self, id: Uuid) -> StoreResult<Option<BatchJobRecord>> {
+        let conn = self.conn()?;
+        let mut rows = conn
+            .query(
+                r#"select id,user_id,token_id,input_file_id,endpoint,completion_window,status,
+                          output_file_id,error_file_id,request_counts,metadata,cancel_requested,
+                          created_at,started_at,completed_at
+                   from batch_jobs where id=?1"#,
+                params![id.to_string()],
+            )
+            .await?;
+        let Some(row) = rows.next().await? else {
+            return Ok(None);
+        };
+        Ok(Some(batch_job_record(&row)?))
+    }
+
     async fn cancel_batch_job(&self, user_id: Uuid, id: Uuid) -> StoreResult<()> {
         let conn = self.conn()?;
         conn.execute(
             "update batch_jobs set cancel_requested=1,status='cancelling' where id=?1 and user_id=?2 and status in ('in_progress','finalizing')",
             params![id.to_string(), user_id.to_string()],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn cancel_batch_job_any(&self, id: Uuid) -> StoreResult<()> {
+        let conn = self.conn()?;
+        conn.execute(
+            "update batch_jobs set cancel_requested=1,status='cancelling' where id=?1 and status in ('in_progress','finalizing')",
+            params![id.to_string()],
         )
         .await?;
         Ok(())
@@ -1287,6 +1765,123 @@ fn token_record(row: &Row) -> StoreResult<ApiTokenRecord> {
         last_used_at: opt_integer(row, 9)?.map(ts).transpose()?,
         created_at: ts(integer(row, 10)?)?,
         revoked_at: opt_integer(row, 11)?.map(ts).transpose()?,
+    })
+}
+
+fn user_record(row: &Row) -> StoreResult<UserRecord> {
+    Ok(UserRecord {
+        id: Uuid::parse_str(&text(row, 0)?)
+            .map_err(|error| StoreError::Invalid(error.to_string()))?,
+        email: text(row, 1)?,
+        name: text(row, 2)?,
+        role: text(row, 3)?,
+        disabled: boolean(row, 4)?,
+        created_at: ts(integer(row, 5)?)?,
+        last_login_at: opt_integer(row, 6)?.map(ts).transpose()?,
+    })
+}
+
+fn provider_record(row: &Row) -> StoreResult<ProviderRecord> {
+    Ok(ProviderRecord {
+        id: Uuid::parse_str(&text(row, 0)?)
+            .map_err(|error| StoreError::Invalid(error.to_string()))?,
+        name: text(row, 1)?,
+        kind: text(row, 2)?,
+        base_url: text(row, 3)?,
+        api_key_ciphertext: opt_blob(row, 4)?,
+        headers: json(row, 5)?,
+        timeout_ms: opt_integer(row, 6)?.map(|value| value as i32),
+        enabled: boolean(row, 7)?,
+        created_at: ts(integer(row, 8)?)?,
+    })
+}
+
+fn model_record(row: &Row) -> StoreResult<ModelRecord> {
+    Ok(ModelRecord {
+        id: text(row, 0)?,
+        name: text(row, 1)?,
+        description: opt_text(row, 2)?,
+        context_length: opt_integer(row, 3)?.map(|value| value as i32),
+        max_completion_tokens: opt_integer(row, 4)?.map(|value| value as i32),
+        pricing: opt_json(row, 5)?,
+        capabilities: json(row, 6)?,
+        supported_parameters: serde_json::from_str(&text(row, 7)?).unwrap_or_default(),
+        policy: json(row, 8)?,
+        enabled: boolean(row, 9)?,
+        created_at: ts(integer(row, 10)?)?,
+    })
+}
+
+fn deployment_record(row: &Row) -> StoreResult<DeploymentRecord> {
+    Ok(DeploymentRecord {
+        id: Uuid::parse_str(&text(row, 0)?)
+            .map_err(|error| StoreError::Invalid(error.to_string()))?,
+        model_id: text(row, 1)?,
+        provider_id: Uuid::parse_str(&text(row, 2)?)
+            .map_err(|error| StoreError::Invalid(error.to_string()))?,
+        upstream_model: text(row, 3)?,
+        weight: integer(row, 4)? as i32,
+        priority: integer(row, 5)? as i32,
+        capabilities: json(row, 6)?,
+        pricing: opt_json(row, 7)?,
+        timeout_ms: opt_integer(row, 8)?.map(|value| value as i32),
+        enabled: boolean(row, 9)?,
+        created_at: ts(integer(row, 10)?)?,
+    })
+}
+
+fn managed_request_row(row: &Row) -> StoreResult<ManagedRequestRow> {
+    Ok(ManagedRequestRow {
+        id: Uuid::parse_str(&text(row, 0)?)
+            .map_err(|error| StoreError::Invalid(error.to_string()))?,
+        request_id: text(row, 1)?,
+        model: text(row, 2)?,
+        provider: opt_text(row, 3)?,
+        operation: text(row, 4)?,
+        status: integer(row, 5)? as i32,
+        error_kind: opt_text(row, 6)?,
+        error_message: opt_text(row, 7)?,
+        latency_ms: integer(row, 8)?,
+        prompt_tokens: integer(row, 9)? as i32,
+        completion_tokens: integer(row, 10)? as i32,
+        total_tokens: integer(row, 11)? as i32,
+        cost: opt_real(row, 12)?,
+        cancelled: boolean(row, 13)?,
+        user_id: opt_text(row, 14)?
+            .map(|value| Uuid::parse_str(&value))
+            .transpose()
+            .map_err(|error| StoreError::Invalid(error.to_string()))?,
+        token_id: opt_text(row, 15)?
+            .map(|value| Uuid::parse_str(&value))
+            .transpose()
+            .map_err(|error| StoreError::Invalid(error.to_string()))?,
+        token_prefix: opt_text(row, 16)?,
+        created_at: ts(integer(row, 17)?)?,
+    })
+}
+
+fn opt_real(row: &Row, index: usize) -> StoreResult<Option<f64>> {
+    match value(row, index)? {
+        TursoValue::Real(value) => Ok(Some(value)),
+        TursoValue::Integer(value) => Ok(Some(value as f64)),
+        TursoValue::Null => Ok(None),
+        other => Err(StoreError::Invalid(format!("expected real, got {other:?}"))),
+    }
+}
+
+fn management_token_record(row: &Row) -> StoreResult<ManagementTokenRecord> {
+    Ok(ManagementTokenRecord {
+        id: Uuid::parse_str(&text(row, 0)?)
+            .map_err(|error| StoreError::Invalid(error.to_string()))?,
+        user_id: Uuid::parse_str(&text(row, 1)?)
+            .map_err(|error| StoreError::Invalid(error.to_string()))?,
+        name: text(row, 2)?,
+        prefix: text(row, 3)?,
+        scopes: serde_json::from_str(&text(row, 4)?).unwrap_or_default(),
+        expires_at: opt_integer(row, 5)?.map(ts).transpose()?,
+        last_used_at: opt_integer(row, 6)?.map(ts).transpose()?,
+        created_at: ts(integer(row, 7)?)?,
+        revoked_at: opt_integer(row, 8)?.map(ts).transpose()?,
     })
 }
 

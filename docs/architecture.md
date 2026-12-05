@@ -68,6 +68,9 @@ The application:
 - per-user API tokens, scopes and model allowlists
 - request logging and hourly usage rollups
 - provider/model/deployment management
+- shared `ControlPlane` used by the UI, `/manage/v1` and `/mcp`
+- admin-only management API and management tokens
+- stateless MCP Streamable HTTP server with protected-resource metadata
 - async batch worker
 - Topcoat UI
 - axum inference router mounted through Topcoat's `TowerRoute`
@@ -93,9 +96,22 @@ client
   -> ApiObserver (request log, usage, cost)
 ```
 
-Management actions in the UI call the same service/repository layer directly.
-A future management JSON API can wrap those services without changing the
-inference path.
+Management actions in the UI, `/manage/v1` and `/mcp` call `ControlPlane`. It
+validates inputs, encrypts provider keys, writes audit entries and asks
+`ReloadableEngine` to rebuild the catalog. The inference path is unchanged.
+
+```text
+management client
+  -> Topcoat tower router
+  -> management auth (OIDC access token or sk-mg- token, local admin role)
+  -> ControlPlane
+  -> Store
+  -> audit + ReloadableEngine::reload()
+```
+
+MCP uses rmcp's stateless Streamable HTTP transport. Every HTTP request carries
+its bearer token; the auth middleware injects `AuthContext` into the request
+parts and tool handlers read it from `RequestContext`.
 
 ## Storage
 
@@ -104,6 +120,7 @@ the local/single-appliance backend. Both implement `Store`. Tables:
 
 - `users`, `sessions`, `oidc_links`, `oidc_states`, `bootstrap_tokens`
 - `api_tokens`
+- `management_tokens`
 - `providers`, `virtual_models`, `deployments`
 - `request_logs`, `usage_buckets`
 - `batch_files`, `batch_jobs`, `batch_items`
@@ -164,4 +181,5 @@ discovered by `module_router!()`; they are registered in `ui::router_with_assets
 - Ollama tool calls have no native IDs; canonical IDs are synthesized.
   Ollama management endpoints return 501.
 - No OpenAI Responses API.
-- Management JSON API is not exposed; the UI is the management surface.
+- HomeID has no dynamic client registration, so MCP OAuth onboarding requires a
+  manually registered client or a management token.

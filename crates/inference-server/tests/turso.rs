@@ -273,3 +273,138 @@ async fn turso_backend_runs_batch_jobs() {
     assert!(completed.is_some(), "batch did not complete");
     let _ = std::fs::remove_file(&path);
 }
+
+#[tokio::test]
+async fn turso_management_token_and_catalog_crud() {
+    use inference_server::manage::tokens::{ManagementTokenStore, SCOPE_READ, SCOPE_WRITE};
+
+    let path = format!("/tmp/opencode/turso-manage-{}.db", Uuid::now_v7().simple());
+    let _ = std::fs::remove_file(&path);
+    let store: Arc<dyn Store> = Arc::new(TursoStore::open(&path).await.unwrap());
+    store.migrate().await.unwrap();
+
+    let user_id = Uuid::now_v7();
+    store
+        .insert_user(&UserRecord {
+            id: user_id,
+            email: "manage@example.com".to_string(),
+            name: "Manage".to_string(),
+            role: "admin".to_string(),
+            disabled: false,
+            created_at: time::OffsetDateTime::now_utc(),
+            last_login_at: None,
+        })
+        .await
+        .unwrap();
+
+    let tokens = ManagementTokenStore::new(store.clone());
+    let created = tokens
+        .create(
+            user_id,
+            "test",
+            vec![SCOPE_READ.to_string(), SCOPE_WRITE.to_string()],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(tokens.list(None).await.unwrap().len(), 1);
+    let auth = tokens
+        .authenticate(&created.plaintext)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(auth.user_id, user_id);
+    assert_eq!(auth.role, "admin");
+    assert!(tokens.authenticate("sk-mg-wrong").await.unwrap().is_none());
+    tokens.revoke(created.record.id).await.unwrap();
+    assert!(
+        tokens
+            .authenticate(&created.plaintext)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let provider = ProviderRecord {
+        id: Uuid::now_v7(),
+        name: "p".to_string(),
+        kind: "openai".to_string(),
+        base_url: "http://127.0.0.1:9/v1".to_string(),
+        api_key_ciphertext: None,
+        headers: json!({}),
+        timeout_ms: None,
+        enabled: true,
+        created_at: time::OffsetDateTime::now_utc(),
+    };
+    store.insert_provider(&provider).await.unwrap();
+    let mut fetched = store.get_provider(provider.id).await.unwrap().unwrap();
+    fetched.name = "renamed".to_string();
+    store.update_provider(&fetched).await.unwrap();
+    assert_eq!(
+        store.get_provider(provider.id).await.unwrap().unwrap().name,
+        "renamed"
+    );
+    store.delete_provider(provider.id).await.unwrap();
+
+    let model = ModelRecord {
+        id: "m".to_string(),
+        name: "M".to_string(),
+        description: None,
+        context_length: None,
+        max_completion_tokens: None,
+        pricing: None,
+        capabilities: json!({"chat": true}),
+        supported_parameters: vec![],
+        policy: json!({}),
+        enabled: true,
+        created_at: time::OffsetDateTime::now_utc(),
+    };
+    store.insert_model(&model).await.unwrap();
+    let mut fetched = store.get_model("m").await.unwrap().unwrap();
+    fetched.name = "M2".to_string();
+    store.update_model(&fetched).await.unwrap();
+    assert_eq!(store.get_model("m").await.unwrap().unwrap().name, "M2");
+    store.delete_model("m").await.unwrap();
+
+    store
+        .audit(
+            Some(user_id),
+            "test.action",
+            Some("target"),
+            Some(&json!({"ok": true})),
+        )
+        .await
+        .unwrap();
+    let audit = store.recent_audit(10, 0).await.unwrap();
+    assert!(audit.iter().any(|row| row.action == "test.action"));
+    assert!(
+        store
+            .list_users()
+            .await
+            .unwrap()
+            .iter()
+            .any(|u| u.id == user_id)
+    );
+
+    let requests = store
+        .request_logs_filtered(&inference_server::store::RequestLogFilter {
+            limit: 10,
+            offset: 0,
+            model: Some("m".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(requests.is_empty());
+    let usage = store
+        .usage_summary(
+            time::OffsetDateTime::now_utc() - time::Duration::days(1),
+            inference_server::store::UsageGroup::Model,
+            10,
+        )
+        .await
+        .unwrap();
+    assert!(usage.is_empty());
+
+    let _ = std::fs::remove_file(&path);
+}

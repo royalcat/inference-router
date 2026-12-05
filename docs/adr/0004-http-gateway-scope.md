@@ -2,7 +2,8 @@
 
 ## Status
 
-Accepted.
+Accepted. The management-API clause is superseded by
+[ADR 0005](0005-management-api-and-mcp.md); the inference scope is unchanged.
 
 ## Decision
 

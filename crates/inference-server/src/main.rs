@@ -4,6 +4,10 @@ use inference_server::app::build_api;
 use inference_server::config::Config;
 use inference_server::crypto::MasterKey;
 use inference_server::db::Db;
+use inference_server::manage::api::{ManageState, router as manage_router};
+use inference_server::manage::auth::ManageAuth;
+use inference_server::manage::service::ControlPlane;
+use inference_server::mcp::{McpState, router as mcp_router};
 use inference_server::oidc::OidcClient;
 use inference_server::ui::{self, WebApp};
 use tracing_subscriber::EnvFilter;
@@ -38,6 +42,18 @@ async fn main() -> anyhow::Result<()> {
         println!("Open {base}/login/bootstrap?token={token}");
         return Ok(());
     }
+    if args.get(1).map(String::as_str) == Some("admin")
+        && args.get(2).map(String::as_str) == Some("management-token")
+    {
+        let db = Db::connect(&config.database_url, config.db_backend.as_deref()).await?;
+        db.migrate().await?;
+        let command = args
+            .get(3)
+            .map(String::as_str)
+            .ok_or_else(|| anyhow::anyhow!("use create, list or revoke"))?;
+        inference_server::cli::management_token(db.store(), command, &args[4..]).await?;
+        return Ok(());
+    }
     let db = Db::connect(&config.database_url, config.db_backend.as_deref()).await?;
     db.migrate().await?;
     let master_key = MasterKey::new(config.master_key);
@@ -48,8 +64,30 @@ async fn main() -> anyhow::Result<()> {
         .oidc
         .clone()
         .map(|settings| OidcClient::new(settings, config.admin_emails.clone()));
-    let web = WebApp::new(store, config.clone(), master_key, oidc, engine);
-    let app = ui::router(web, api);
+    let control = ControlPlane::new(
+        store.clone(),
+        master_key.clone(),
+        engine.clone(),
+        config.clone(),
+    );
+    let auth = ManageAuth::new(store.clone(), oidc.clone());
+    let mut control_router = if config.manage_enabled {
+        manage_router(ManageState {
+            control: control.clone(),
+            auth: auth.clone(),
+        })
+    } else {
+        axum::Router::new()
+    };
+    if config.mcp_enabled {
+        control_router = control_router.merge(mcp_router(McpState {
+            control: control.clone(),
+            auth,
+            config: config.clone(),
+        }));
+    }
+    let web = WebApp::new(store, config.clone(), master_key, oidc, engine, control);
+    let app = ui::router(web, api, control_router);
     for route in app.routes() {
         tracing::debug!(path = route.path().as_str(), "registered route");
     }

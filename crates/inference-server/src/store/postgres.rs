@@ -5,10 +5,12 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{
-    ApiTokenRecord, BatchCounts, BatchFileRecord, BatchItemRecord, BatchJobRecord, BatchOutputItem,
-    ClaimedBatchItem, CurrentUserRecord, DashboardStats, DeploymentRecord, ModelRecord,
-    OidcStateRecord, ProviderRecord, RecentRequestRecord, RequestLogRecord, RequestLogRow, Store,
-    StoreError, StoreResult, TokenAuthRecord, TokenUsageRecord, UsageRecord, UserRecord,
+    ApiTokenRecord, AuditRecord, BatchCounts, BatchFileRecord, BatchItemRecord, BatchJobRecord,
+    BatchOutputItem, ClaimedBatchItem, CurrentUserRecord, DashboardStats, DeploymentRecord,
+    ManagedRequestRow, ManagementTokenAuthRecord, ManagementTokenRecord, ModelRecord,
+    OidcStateRecord, ProviderRecord, RecentRequestRecord, RequestLogFilter, RequestLogRecord,
+    RequestLogRow, Store, StoreError, StoreResult, TokenAuthRecord, TokenUsageRecord, UsageGroup,
+    UsageRecord, UsageSummaryRecord, UserRecord,
 };
 
 pub struct PostgresStore {
@@ -39,6 +41,39 @@ impl Store for PostgresStore {
             "select id, email, name, role, disabled, created_at, last_login_at from users where email = $1",
         )
         .bind(email)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    async fn user_by_id(&self, id: Uuid) -> StoreResult<Option<UserRecord>> {
+        Ok(sqlx::query_as(
+            "select id, email, name, role, disabled, created_at, last_login_at from users where id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    async fn list_users(&self) -> StoreResult<Vec<UserRecord>> {
+        Ok(sqlx::query_as(
+            "select id, email, name, role, disabled, created_at, last_login_at from users order by email",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    async fn user_by_oidc_link(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> StoreResult<Option<UserRecord>> {
+        Ok(sqlx::query_as(
+            r#"select u.id, u.email, u.name, u.role, u.disabled, u.created_at, u.last_login_at
+               from users u join oidc_links l on l.user_id = u.id
+               where l.issuer = $1 and l.subject = $2"#,
+        )
+        .bind(issuer)
+        .bind(subject)
         .fetch_optional(&self.pool)
         .await?)
     }
@@ -298,6 +333,82 @@ impl Store for PostgresStore {
         .await?)
     }
 
+    async fn insert_management_token(
+        &self,
+        record: &ManagementTokenRecord,
+        hash: &[u8],
+    ) -> StoreResult<()> {
+        sqlx::query(
+            r#"insert into management_tokens
+               (id,user_id,name,prefix,hash,scopes,expires_at,created_at,last_used_at,revoked_at)
+               values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)"#,
+        )
+        .bind(record.id)
+        .bind(record.user_id)
+        .bind(&record.name)
+        .bind(&record.prefix)
+        .bind(hash)
+        .bind(&record.scopes)
+        .bind(record.expires_at)
+        .bind(record.created_at)
+        .bind(record.last_used_at)
+        .bind(record.revoked_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn authenticate_management_token(
+        &self,
+        hash: &[u8],
+    ) -> StoreResult<Option<ManagementTokenAuthRecord>> {
+        Ok(sqlx::query_as(
+            r#"select t.id as token_id, t.user_id, t.scopes, t.prefix, t.expires_at, t.revoked_at,
+                      u.email, u.role, u.disabled
+               from management_tokens t join users u on u.id = t.user_id
+               where t.hash = $1 and t.revoked_at is null
+                 and (t.expires_at is null or t.expires_at > now())
+                 and not u.disabled"#,
+        )
+        .bind(hash)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    async fn touch_management_token(&self, token_id: Uuid) -> StoreResult<()> {
+        sqlx::query("update management_tokens set last_used_at = now() where id = $1")
+            .bind(token_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn list_management_tokens(
+        &self,
+        user_id: Option<Uuid>,
+    ) -> StoreResult<Vec<ManagementTokenRecord>> {
+        let sql = if user_id.is_some() {
+            "select id,user_id,name,prefix,scopes,expires_at,last_used_at,created_at,revoked_at from management_tokens where user_id = $1 order by created_at desc"
+        } else {
+            "select id,user_id,name,prefix,scopes,expires_at,last_used_at,created_at,revoked_at from management_tokens order by created_at desc"
+        };
+        let mut query = sqlx::query_as(sql);
+        if let Some(user_id) = user_id {
+            query = query.bind(user_id);
+        }
+        Ok(query.fetch_all(&self.pool).await?)
+    }
+
+    async fn revoke_management_token(&self, token_id: Uuid) -> StoreResult<()> {
+        sqlx::query(
+            "update management_tokens set revoked_at = now() where id = $1 and revoked_at is null",
+        )
+        .bind(token_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     async fn token_usage(&self, user_id: Uuid) -> StoreResult<Vec<TokenUsageRecord>> {
         Ok(sqlx::query_as(
             r#"select token_id,
@@ -319,6 +430,15 @@ impl Store for PostgresStore {
         .await?)
     }
 
+    async fn get_provider(&self, id: Uuid) -> StoreResult<Option<ProviderRecord>> {
+        Ok(sqlx::query_as(
+            "select id,name,kind,base_url,api_key_ciphertext,headers,timeout_ms,enabled,created_at from providers where id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     async fn insert_provider(&self, record: &ProviderRecord) -> StoreResult<()> {
         sqlx::query(
             "insert into providers (id,name,kind,base_url,api_key_ciphertext,headers,timeout_ms,enabled,created_at) values ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
@@ -337,6 +457,37 @@ impl Store for PostgresStore {
         Ok(())
     }
 
+    async fn update_provider(&self, record: &ProviderRecord) -> StoreResult<()> {
+        let result = sqlx::query(
+            "update providers set name=$2, kind=$3, base_url=$4, api_key_ciphertext=$5, headers=$6, timeout_ms=$7, enabled=$8, updated_at=now() where id=$1",
+        )
+        .bind(record.id)
+        .bind(&record.name)
+        .bind(&record.kind)
+        .bind(&record.base_url)
+        .bind(&record.api_key_ciphertext)
+        .bind(&record.headers)
+        .bind(record.timeout_ms)
+        .bind(record.enabled)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn delete_provider(&self, id: Uuid) -> StoreResult<()> {
+        let result = sqlx::query("delete from providers where id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
     async fn set_provider_enabled(&self, id: Uuid, enabled: bool) -> StoreResult<()> {
         sqlx::query("update providers set enabled = $2, updated_at = now() where id = $1")
             .bind(id)
@@ -351,6 +502,15 @@ impl Store for PostgresStore {
             "select id,name,description,context_length,max_completion_tokens,pricing,capabilities,supported_parameters,policy,enabled,created_at from virtual_models order by id",
         )
         .fetch_all(&self.pool)
+        .await?)
+    }
+
+    async fn get_model(&self, id: &str) -> StoreResult<Option<ModelRecord>> {
+        Ok(sqlx::query_as(
+            "select id,name,description,context_length,max_completion_tokens,pricing,capabilities,supported_parameters,policy,enabled,created_at from virtual_models where id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
         .await?)
     }
 
@@ -374,11 +534,53 @@ impl Store for PostgresStore {
         Ok(())
     }
 
+    async fn update_model(&self, record: &ModelRecord) -> StoreResult<()> {
+        let result = sqlx::query(
+            "update virtual_models set name=$2, description=$3, context_length=$4, max_completion_tokens=$5, pricing=$6, capabilities=$7, supported_parameters=$8, policy=$9, enabled=$10, updated_at=now() where id=$1",
+        )
+        .bind(&record.id)
+        .bind(&record.name)
+        .bind(&record.description)
+        .bind(record.context_length)
+        .bind(record.max_completion_tokens)
+        .bind(&record.pricing)
+        .bind(&record.capabilities)
+        .bind(&record.supported_parameters)
+        .bind(&record.policy)
+        .bind(record.enabled)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn delete_model(&self, id: &str) -> StoreResult<()> {
+        let result = sqlx::query("delete from virtual_models where id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
     async fn list_deployments(&self) -> StoreResult<Vec<DeploymentRecord>> {
         Ok(sqlx::query_as(
             "select id,model_id,provider_id,upstream_model,weight,priority,capabilities,pricing,timeout_ms,enabled,created_at from deployments order by model_id, priority, weight desc",
         )
         .fetch_all(&self.pool)
+        .await?)
+    }
+
+    async fn get_deployment(&self, id: Uuid) -> StoreResult<Option<DeploymentRecord>> {
+        Ok(sqlx::query_as(
+            "select id,model_id,provider_id,upstream_model,weight,priority,capabilities,pricing,timeout_ms,enabled,created_at from deployments where id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
         .await?)
     }
 
@@ -399,6 +601,39 @@ impl Store for PostgresStore {
         .bind(record.created_at)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    async fn update_deployment(&self, record: &DeploymentRecord) -> StoreResult<()> {
+        let result = sqlx::query(
+            "update deployments set model_id=$2, provider_id=$3, upstream_model=$4, weight=$5, priority=$6, capabilities=$7, pricing=$8, timeout_ms=$9, enabled=$10, updated_at=now() where id=$1",
+        )
+        .bind(record.id)
+        .bind(&record.model_id)
+        .bind(record.provider_id)
+        .bind(&record.upstream_model)
+        .bind(record.weight)
+        .bind(record.priority)
+        .bind(&record.capabilities)
+        .bind(&record.pricing)
+        .bind(record.timeout_ms)
+        .bind(record.enabled)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn delete_deployment(&self, id: Uuid) -> StoreResult<()> {
+        let result = sqlx::query("delete from deployments where id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(StoreError::NotFound);
+        }
         Ok(())
     }
 
@@ -517,20 +752,97 @@ impl Store for PostgresStore {
         .await?)
     }
 
+    async fn request_logs_filtered(
+        &self,
+        filter: &RequestLogFilter,
+    ) -> StoreResult<Vec<ManagedRequestRow>> {
+        let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+            r#"select l.id,l.request_id,l.model,l.provider,l.operation,l.status,l.error_kind,
+                      l.error_message,l.latency_ms,l.prompt_tokens,l.completion_tokens,
+                      l.total_tokens,l.cost::float8 as cost,l.cancelled,l.user_id,l.token_id,
+                      t.prefix as token_prefix,l.created_at
+               from request_logs l left join api_tokens t on t.id = l.token_id
+               where true"#,
+        );
+        if let Some(model) = &filter.model {
+            query.push(" and l.model = ").push_bind(model);
+        }
+        if let Some(status) = filter.status {
+            query.push(" and l.status = ").push_bind(status);
+        }
+        if let Some(user_id) = filter.user_id {
+            query.push(" and l.user_id = ").push_bind(user_id);
+        }
+        if let Some(token_id) = filter.token_id {
+            query.push(" and l.token_id = ").push_bind(token_id);
+        }
+        if let Some(operation) = &filter.operation {
+            query.push(" and l.operation = ").push_bind(operation);
+        }
+        query
+            .push(" order by l.created_at desc, l.id desc limit ")
+            .push_bind(filter.limit)
+            .push(" offset ")
+            .push_bind(filter.offset);
+        Ok(query.build_query_as().fetch_all(&self.pool).await?)
+    }
+
+    async fn usage_summary(
+        &self,
+        since: OffsetDateTime,
+        group: UsageGroup,
+        limit: i64,
+    ) -> StoreResult<Vec<UsageSummaryRecord>> {
+        let key = match group {
+            UsageGroup::Model => "model",
+            UsageGroup::User => "user_id::text",
+            UsageGroup::Token => "token_id::text",
+        };
+        let sql = format!(
+            r#"select {key} as key,
+                      coalesce(sum(requests),0)::bigint as requests,
+                      coalesce(sum(errors),0)::bigint as errors,
+                      coalesce(sum(prompt_tokens),0)::bigint as prompt_tokens,
+                      coalesce(sum(completion_tokens),0)::bigint as completion_tokens,
+                      coalesce(sum(cost),0)::float8 as cost
+               from usage_buckets where bucket >= $1
+               group by {key} order by requests desc limit $2"#
+        );
+        Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(since)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
     async fn audit(
         &self,
         actor: Option<Uuid>,
         action: &str,
         target: Option<&str>,
+        detail: Option<&Value>,
     ) -> StoreResult<()> {
-        sqlx::query("insert into audit_log (id,actor_user_id,action,target) values ($1,$2,$3,$4)")
-            .bind(Uuid::now_v7())
-            .bind(actor)
-            .bind(action)
-            .bind(target)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "insert into audit_log (id,actor_user_id,action,target,detail) values ($1,$2,$3,$4,$5)",
+        )
+        .bind(Uuid::now_v7())
+        .bind(actor)
+        .bind(action)
+        .bind(target)
+        .bind(detail)
+        .execute(&self.pool)
+        .await?;
         Ok(())
+    }
+
+    async fn recent_audit(&self, limit: i64, offset: i64) -> StoreResult<Vec<AuditRecord>> {
+        Ok(sqlx::query_as(
+            "select id,actor_user_id,action,target,detail,created_at from audit_log order by created_at desc, id desc limit $1 offset $2",
+        )
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     async fn insert_batch_file(&self, record: &BatchFileRecord) -> StoreResult<()> {
@@ -649,12 +961,51 @@ impl Store for PostgresStore {
         .await?)
     }
 
+    async fn list_all_batch_jobs(
+        &self,
+        limit: i64,
+        offset: i64,
+    ) -> StoreResult<Vec<BatchJobRecord>> {
+        Ok(sqlx::query_as(
+            r#"select id,user_id,token_id,input_file_id,endpoint,completion_window,status,
+                      output_file_id,error_file_id,request_counts,metadata,cancel_requested,
+                      created_at,started_at,completed_at
+               from batch_jobs order by created_at desc limit $1 offset $2"#,
+        )
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    async fn get_batch_job_any(&self, id: Uuid) -> StoreResult<Option<BatchJobRecord>> {
+        Ok(sqlx::query_as(
+            r#"select id,user_id,token_id,input_file_id,endpoint,completion_window,status,
+                      output_file_id,error_file_id,request_counts,metadata,cancel_requested,
+                      created_at,started_at,completed_at
+               from batch_jobs where id = $1"#,
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
     async fn cancel_batch_job(&self, user_id: Uuid, id: Uuid) -> StoreResult<()> {
         sqlx::query(
             "update batch_jobs set cancel_requested = true, status = 'cancelling' where id = $1 and user_id = $2 and status in ('in_progress','finalizing')",
         )
         .bind(id)
         .bind(user_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn cancel_batch_job_any(&self, id: Uuid) -> StoreResult<()> {
+        sqlx::query(
+            "update batch_jobs set cancel_requested = true, status = 'cancelling' where id = $1 and status in ('in_progress','finalizing')",
+        )
+        .bind(id)
         .execute(&self.pool)
         .await?;
         Ok(())

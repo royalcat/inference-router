@@ -11,10 +11,11 @@ use topcoat::router::error::redirect;
 use topcoat::router::{page, route};
 use topcoat::view::{View, view};
 
+use crate::manage::service::Actor;
 use crate::sessions::{oops, require};
 use crate::tokens::{LOG_MODE_METADATA, TokenRecord, TokenStore};
 use crate::ui::datetime;
-use crate::ui::{WebApp, audit, render_html};
+use crate::ui::{WebApp, render_html};
 
 struct TokenRow {
     record: TokenRecord,
@@ -74,8 +75,10 @@ pub async fn create(cx: &Cx, Form(form): Form<CreateTokenForm>) -> Result<Html<S
         .expires_days
         .filter(|days| *days > 0)
         .map(|days| OffsetDateTime::now_utc() + time::Duration::days(days));
-    let created = match TokenStore::new(app.store.clone())
-        .create(
+    let created = match app
+        .control
+        .create_api_token(
+            Actor::ui(Some(user.user_id)),
             user.user_id,
             name,
             vec!["*".to_string()],
@@ -91,13 +94,6 @@ pub async fn create(cx: &Cx, Form(form): Form<CreateTokenForm>) -> Result<Html<S
             return render_html(render(cx, None, Some(error.message)).await?, cx).await;
         }
     };
-    audit(
-        &app.store,
-        Some(user.user_id),
-        "token.created",
-        Some(&created.record.name),
-    )
-    .await;
     render_html(render(cx, Some(created.plaintext), None).await?, cx).await
 }
 
@@ -105,17 +101,10 @@ pub async fn create(cx: &Cx, Form(form): Form<CreateTokenForm>) -> Result<Html<S
 pub async fn revoke(cx: &Cx, Form(form): Form<RevokeTokenForm>) -> Result<()> {
     let app = context::<WebApp>(cx);
     let user = require(cx, &app.store).await?;
-    TokenStore::new(app.store.clone())
-        .revoke(user.user_id, form.id)
+    app.control
+        .revoke_api_token(Actor::ui(Some(user.user_id)), user.user_id, form.id)
         .await
         .map_err(|error| topcoat::Error::msg(error.message))?;
-    audit(
-        &app.store,
-        Some(user.user_id),
-        "token.revoked",
-        Some(&form.id.to_string()),
-    )
-    .await;
     Err(redirect("/tokens").into())
 }
 

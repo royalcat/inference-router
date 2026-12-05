@@ -27,6 +27,7 @@ use topcoat::{Result, tailwind};
 use crate::app::ReloadableEngine;
 use crate::config::Config;
 use crate::crypto::MasterKey;
+use crate::manage::service::ControlPlane;
 use crate::oidc::OidcClient;
 use crate::sessions::{SESSION_LIFETIME_DAYS, current, oops};
 use crate::store::Store;
@@ -41,6 +42,7 @@ pub struct WebApp {
     pub master_key: MasterKey,
     pub oidc: Option<OidcClient>,
     pub engine: Arc<ReloadableEngine>,
+    pub control: ControlPlane,
 }
 
 impl WebApp {
@@ -50,6 +52,7 @@ impl WebApp {
         master_key: MasterKey,
         oidc: Option<OidcClient>,
         engine: Arc<ReloadableEngine>,
+        control: ControlPlane,
     ) -> Self {
         Self {
             store,
@@ -57,6 +60,7 @@ impl WebApp {
             master_key,
             oidc,
             engine,
+            control,
         }
     }
 
@@ -69,13 +73,18 @@ impl WebApp {
 }
 
 /// Load the staged asset bundle and build the full application router.
-pub fn router(web: WebApp, api: Router) -> TopcoatRouter {
+pub fn router(web: WebApp, api: Router, manage: Router) -> TopcoatRouter {
     let assets = AssetBundle::load()
         .expect("asset bundle next to the executable (run `topcoat asset bundle --package inference-server`)");
-    router_with_assets(web, api, assets)
+    router_with_assets(web, api, manage, assets)
 }
 
-pub fn router_with_assets(web: WebApp, api: Router, assets: AssetBundle) -> TopcoatRouter {
+pub fn router_with_assets(
+    web: WebApp,
+    api: Router,
+    manage: Router,
+    assets: AssetBundle,
+) -> TopcoatRouter {
     module_router!()
         .page(dashboard::page)
         .route(login::oidc_start)
@@ -90,10 +99,23 @@ pub fn router_with_assets(web: WebApp, api: Router, assets: AssetBundle) -> Topc
         .route(models::create_deployment)
         .route(batches::download)
         .route(batches::cancel)
+        .route(settings::create_management_token)
+        .route(settings::revoke_management_token)
         .route(TowerRoute::any("/v1/{*rest}", api.clone()))
         .route(TowerRoute::any("/api/{*rest}", api.clone()))
         .route(TowerRoute::any("/api/v1/{*rest}", api.clone()))
         .route(TowerRoute::any("/health", api))
+        .route(TowerRoute::any("/manage/{*rest}", manage.clone()))
+        .route(TowerRoute::any("/manage", manage.clone()))
+        .route(TowerRoute::any("/mcp", manage.clone()))
+        .route(TowerRoute::any(
+            "/.well-known/oauth-protected-resource",
+            manage.clone(),
+        ))
+        .route(TowerRoute::any(
+            "/.well-known/oauth-protected-resource/{*rest}",
+            manage,
+        ))
         .assets(assets)
         .with(web)
         .with(SessionLifetime(Duration::from_secs(
@@ -168,7 +190,7 @@ pub async fn audit(
     action: &str,
     target: Option<&str>,
 ) {
-    if let Err(error) = store.audit(actor, action, target).await {
+    if let Err(error) = store.audit(actor, action, target, None).await {
         tracing::warn!(%error, "could not write audit log");
     }
 }

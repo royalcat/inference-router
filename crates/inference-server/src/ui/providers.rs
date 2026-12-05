@@ -9,10 +9,10 @@ use topcoat::router::{page, route};
 use topcoat::view::{View, view};
 use uuid::Uuid;
 
+use crate::manage::service::{Actor, CreateProvider, UpdateProvider};
 use crate::sessions::{oops, require_admin};
-use crate::store::ProviderRecord;
 use crate::ui::datetime;
-use crate::ui::{WebApp, audit, page_error};
+use crate::ui::{WebApp, page_error};
 
 #[derive(Debug, Deserialize)]
 pub struct ProviderForm {
@@ -161,46 +161,26 @@ pub async fn create(cx: &Cx, Form(form): Form<ProviderForm>) -> Result<()> {
     if name.is_empty() || form.base_url.trim().is_empty() {
         return Err(page_error("name and base URL are required"));
     }
-    let kind = match form.kind.as_str() {
-        "openai" => "openai",
-        "anthropic" => "anthropic",
-        "systemone" => "systemone",
-        "ollama" => "ollama",
-        _ => return Err(page_error("unknown provider kind")),
-    };
-    let api_key = form
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|key| !key.is_empty())
-        .map(|key| app.master_key.encrypt(key.as_bytes()))
-        .transpose()
-        .map_err(|error| page_error(&error.to_string()))?;
-    app.store
-        .insert_provider(&ProviderRecord {
-            id: Uuid::now_v7(),
-            name: name.to_string(),
-            kind: kind.to_string(),
-            base_url: form.base_url.trim().to_string(),
-            api_key_ciphertext: api_key,
-            headers: serde_json::json!({}),
-            timeout_ms: form
-                .timeout_ms
-                .filter(|value| *value > 0)
-                .map(|value| value as i32),
-            enabled: true,
-            created_at: time::OffsetDateTime::now_utc(),
-        })
+    if form.base_url.trim().is_empty() {
+        return Err(page_error("base URL is required"));
+    }
+    app.control
+        .create_provider(
+            Actor::ui(Some(user.user_id)),
+            CreateProvider {
+                name: name.to_string(),
+                kind: form.kind.clone(),
+                base_url: form.base_url.clone(),
+                api_key: form.api_key.clone(),
+                timeout_ms: form
+                    .timeout_ms
+                    .filter(|value| *value > 0)
+                    .map(|value| value as i32),
+                enabled: Some(true),
+            },
+        )
         .await
-        .map_err(oops)?;
-    audit(
-        &app.store,
-        Some(user.user_id),
-        "provider.created",
-        Some(name),
-    )
-    .await;
-    app.reload().await;
+        .map_err(|error| page_error(&error.message))?;
     Err(redirect("/providers").into())
 }
 
@@ -209,21 +189,16 @@ pub async fn toggle(cx: &Cx, Form(form): Form<ToggleForm>) -> Result<()> {
     let app = context::<WebApp>(cx);
     let user = require_admin(cx, &app.store).await?;
     let enabled = form.enabled == "true";
-    app.store
-        .set_provider_enabled(form.id, enabled)
+    app.control
+        .update_provider(
+            Actor::ui(Some(user.user_id)),
+            form.id,
+            UpdateProvider {
+                enabled: Some(enabled),
+                ..UpdateProvider::default()
+            },
+        )
         .await
-        .map_err(oops)?;
-    audit(
-        &app.store,
-        Some(user.user_id),
-        if enabled {
-            "provider.enabled"
-        } else {
-            "provider.disabled"
-        },
-        Some(&form.id.to_string()),
-    )
-    .await;
-    app.reload().await;
+        .map_err(|error| page_error(&error.message))?;
     Err(redirect("/providers").into())
 }

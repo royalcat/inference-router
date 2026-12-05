@@ -20,6 +20,8 @@ pub struct OidcConfig {
     pub client_id: String,
     pub client_secret: String,
     pub redirect_url: String,
+    /// Audience for API bearer access tokens. Defaults to `client_id`.
+    pub audience: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -31,6 +33,10 @@ pub struct Config {
     pub admin_emails: Vec<String>,
     pub public_url: Option<String>,
     pub oidc: Option<OidcConfig>,
+    pub manage_enabled: bool,
+    pub mcp_enabled: bool,
+    pub mcp_allowed_hosts: Vec<String>,
+    pub mcp_allowed_origins: Vec<String>,
 }
 
 impl Config {
@@ -87,9 +93,14 @@ impl Config {
                 client_id: required("INFERENCE_OIDC_CLIENT_ID")?,
                 client_secret: required("INFERENCE_OIDC_CLIENT_SECRET")?,
                 redirect_url: required("INFERENCE_OIDC_REDIRECT_URL")?,
+                audience: optional("INFERENCE_OIDC_AUDIENCE"),
             }),
             _ => None,
         };
+        let manage_enabled = bool_env("INFERENCE_MANAGE_ENABLED", true);
+        let mcp_enabled = bool_env("INFERENCE_MCP_ENABLED", true);
+        let mcp_allowed_hosts = list_env("INFERENCE_MCP_ALLOWED_HOSTS");
+        let mcp_allowed_origins = list_env("INFERENCE_MCP_ALLOWED_ORIGINS");
         Ok(Self {
             database_url,
             db_backend,
@@ -98,7 +109,30 @@ impl Config {
             admin_emails,
             public_url,
             oidc,
+            manage_enabled,
+            mcp_enabled,
+            mcp_allowed_hosts,
+            mcp_allowed_origins,
         })
+    }
+
+    pub fn database_kind(&self) -> &str {
+        if let Some(backend) = self.db_backend.as_deref() {
+            return backend;
+        }
+        if self.database_url.starts_with("postgres://")
+            || self.database_url.starts_with("postgresql://")
+        {
+            "postgres"
+        } else {
+            "turso"
+        }
+    }
+
+    pub fn effective_public_url(&self) -> String {
+        self.public_url
+            .clone()
+            .unwrap_or_else(|| format!("http://{}", self.bind))
     }
 }
 
@@ -108,4 +142,35 @@ fn required(name: &'static str) -> Result<String, ConfigError> {
         .ok()
         .filter(|value| !value.is_empty())
         .ok_or(ConfigError::Missing(name))
+}
+
+fn optional(name: &'static str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn bool_env(name: &'static str, default: bool) -> bool {
+    optional(name)
+        .map(|value| {
+            matches!(
+                value.to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(default)
+}
+
+fn list_env(name: &'static str) -> Vec<String> {
+    optional(name)
+        .map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }

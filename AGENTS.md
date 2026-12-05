@@ -31,6 +31,7 @@ Recent commits:
 - `df79201` — initial library, router, Postgres control plane, batch and UI.
 - `e80607c` — documentation of the implemented surface and batch worker.
 - `ad429e0` — native Ollama API/client, Turso backend, MIT license.
+- management JSON API, management tokens and MCP control plane (current).
 
 Current implementation status:
 
@@ -47,6 +48,10 @@ Current implementation status:
   bootstrap.
 - Auth: OIDC authorization code + PKCE, sessions, one-time bootstrap links,
   hashed per-user API tokens.
+- Management API: admin-only JSON control plane at `/manage/v1`, authenticated
+  by an OIDC access token or a dedicated `sk-mg-` management token.
+- MCP: stateless Streamable HTTP management server at `/mcp` (rmcp 3.12), with
+  OAuth protected-resource metadata and the same admin credentials.
 - Logging: per-token `off` / `metadata` / `bodies`, hourly usage buckets, audit
   log and structured request logs.
 - License: MIT.
@@ -83,8 +88,11 @@ crates/inference-server/
   src/catalog_loader.rs  Store records -> router Catalog
   src/tokens.rs          token create/list/revoke/authenticate
   src/sessions.rs        Topcoat session helpers
-  src/oidc.rs            OIDC discovery/PKCE/ID-token verification
+  src/oidc.rs            OIDC discovery, PKCE, ID/access-token verification
   src/bootstrap.rs       one-time admin links
+  src/cli.rs             operator management-token commands
+  src/manage/            shared control plane, REST API, management tokens, auth
+  src/mcp/               rmcp Streamable HTTP server, tools, resource metadata
   src/observer.rs        request logs + usage buckets
   src/ui/                Topcoat pages, layout, audit helper
 docs/                    architecture, compatibility, ADRs
@@ -98,8 +106,10 @@ docs/                    architecture, compatibility, ADRs
 - All persistence goes through `Store`. Do not add new raw SQL to server modules
   or UI pages.
 - Postgres and Turso are the two supported backends. There is no SQLite fallback.
-- Management is UI-first. Do not add public management JSON APIs unless asked;
-  the inference API is the public API.
+- Management is UI-first for humans, but `/manage/v1` and `/mcp` are the
+  supported automation surfaces. Both are admin-only and require an OIDC access
+  token or `sk-mg-` management token. Inference remains `/v1`, `/api/v1`, `/api`
+  and the native Ollama routes.
 - OpenRouter is the reference for the inference wire surface only.
 - Never log provider API keys, bootstrap tokens, API tokens or OIDC client
   secrets. Tokens are hashed; provider keys are encrypted with the master key.
@@ -125,7 +135,12 @@ docs/                    architecture, compatibility, ADRs
   provider id. Same-dialect passthrough is not implemented yet; canonical
   translation is the current path.
 - The server reloads the routing catalog after provider/model/deployment changes.
-  `WebApp::reload()` is best-effort and logs failures.
+  `ControlPlane` owns validation, encryption, audit and reload for UI/REST/MCP.
+  Reload is best-effort; a write response reports `meta.catalog_reload=failed`
+  when the live graph could not be rebuilt.
+- Management authorization happens at the transport boundary. The service layer
+  does not check roles; every REST/MCP handler requires an admin `AuthContext`
+  and `manage:write` for mutations. Management tokens may be read-only.
 
 ## Storage
 
@@ -133,6 +148,7 @@ docs/                    architecture, compatibility, ADRs
 
 - users, OIDC state/links, sessions, bootstrap tokens
 - API tokens and token auth/effective records
+- management tokens and their auth records
 - providers, virtual models, deployments
 - request logs, usage buckets, audit log
 - batch files, jobs, items, claim/complete/retry/finalize
@@ -182,6 +198,11 @@ INFERENCE_OIDC_ISSUER=...
 INFERENCE_OIDC_CLIENT_ID=...
 INFERENCE_OIDC_CLIENT_SECRET=...
 INFERENCE_OIDC_REDIRECT_URL=...
+INFERENCE_OIDC_AUDIENCE=...                  # optional, defaults to client id
+INFERENCE_MANAGE_ENABLED=true
+INFERENCE_MCP_ENABLED=true
+INFERENCE_MCP_ALLOWED_HOSTS=host:port,...    # optional Host allowlist
+INFERENCE_MCP_ALLOWED_ORIGINS=https://...    # optional browser origins
 RUST_LOG=info,sqlx=warn
 ```
 
@@ -241,13 +262,25 @@ canonical `ToolCall`s with synthesized IDs. A 200 response containing an
   `render_html` for a view from a route, or return `Result<()>` for a redirect.
 - Topcoat assets must be staged next to the binary:
   `topcoat asset bundle --package inference-server`.
-- UI management actions audit to `audit_log`.
+- UI management actions audit to `audit_log`; provider/model/token writes go
+  through `ControlPlane`, the same path as REST and MCP.
+- Management tokens are created on the Settings page or with
+  `inference-server admin management-token create|list|revoke`. With Turso,
+  stop the server before running a write CLI command (exclusive file lock).
 - Sessions are opaque server-side hashes stored in the selected database.
-- OIDC is authorization code + PKCE. Discovery and authorization URL generation
-  are tested; the token exchange/ID-token path still needs an integration test
-  against HomeID or Keycloak.
+- OIDC is authorization code + PKCE. Access-token verification uses a cached
+  JWKS, issuer and `aud` (client id by default). The interactive token
+  exchange/ID-token path still needs an integration test against HomeID or
+  Keycloak.
 - Bootstrap links are single-use, expire in 30 minutes and are printed by
   `inference-server admin bootstrap --email ...`.
+- MCP is stateless (`legacy_session_mode=false`). Every request authenticates;
+  auth is injected into `Parts` and read by tool handlers. Protected-resource
+  metadata is public at `/.well-known/oauth-protected-resource[/mcp]`.
+- HomeID has no dynamic client registration or client-id metadata documents.
+  MCP clients that require automatic OAuth registration will not complete the
+  flow; use a manually registered client or a management token. A local OAuth
+  proxy is future work.
 
 ## Build, test, deploy
 
@@ -268,6 +301,7 @@ Equivalent direct commands:
 
 ```sh
 DATABASE_URL=postgres://inference:inference@localhost:55432/inference cargo test --workspace
+cargo test -p inference-server --test manage   # management API + MCP
 cargo test -p inference-server --test turso
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
@@ -287,11 +321,17 @@ non-root. Turso data is `/data/router.db` in the `server-turso` profile.
 ## Security
 
 - API tokens: `sk-ir-...`, SHA-256 hash at rest, prefix displayed, shown once.
+- Management tokens: `sk-mg-...`, SHA-256 hash at rest, `manage:read` /
+  `manage:write`, expiry and revocation, shown once. They are separate from
+  inference tokens and only work on `/manage/v1` and `/mcp`.
+- OIDC bearer access tokens: issuer/JWKS/audience validation; ID tokens are
+  rejected. A user without an `oidc_link` is resolved through userinfo and must
+  already be an administrator to use management surfaces.
 - Provider credentials: ChaCha20-Poly1305 envelope with a master key.
 - Log modes: `off`, `metadata`, `bodies`; data URLs and long strings are
   redacted before storage.
-- Request body limits: 32 MiB default, 96 MiB for SystemOne.
-- No public management API; the UI is the management surface.
+- Request body limits: 32 MiB default, 96 MiB for SystemOne; management API
+  2 MiB; MCP 4 MiB (rmcp default).
 - Do not log raw tokens, provider keys, OIDC secrets or full media bodies.
 
 ## Known gaps / next work
@@ -304,6 +344,8 @@ non-root. Turso data is `/data/router.db` in the `server-turso` profile.
 - Turso cloud sync and object storage for large batches.
 - Adoption of `inference-api` in `rocket-inference` (replace duplicated server
   route plumbing and verify OpenAI/Ollama/SystemOne parity).
-- Public management JSON API is intentionally out of scope; if added, wrap the
-  existing Store/service layer, not raw SQL.
+- MCP OAuth proxy / dynamic client registration so browser MCP clients can
+  authenticate with HomeID without manual client setup.
+- Per-scope hiding of MCP write tools for read-only tokens (calls are already
+  rejected; `tools/list` currently shows all tools).
 - License: MIT.

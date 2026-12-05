@@ -12,14 +12,14 @@ One Rust workspace for two things:
   tokens, per-token request logging, usage statistics, async batch jobs and a
   Topcoat web UI.
 
-The management surface is the web UI for now. Only the inference surface follows
-the OpenRouter API reference. A management JSON API is a later task and is not
-shaped after OpenRouter.
+The management surface is the web UI plus an admin-only JSON API at `/manage/v1`
+and a Model Context Protocol server at `/mcp`. Only the inference surface
+follows the OpenRouter API reference; management is not shaped after OpenRouter.
 
 ## Architecture
 
 ```text
-inference-server  (Topcoat UI, Postgres/Turso, OIDC, tokens, logs/stats, batch worker)
+inference-server  (Topcoat UI, management API/MCP, Postgres/Turso, OIDC, tokens, logs/stats, batch worker)
         |
         v
 inference-router  (catalog, deployments, provider clients, fallback policy)
@@ -58,6 +58,11 @@ there is one listener and one auth boundary.
 - Per-token requests/tokens/cost columns in the UI.
 - Topcoat pages: dashboard, models, providers, tokens, requests, batch jobs,
   settings, login and bootstrap.
+- Admin-only management API at `/manage/v1`: providers, models, deployments,
+  API tokens, management tokens, users, requests, usage, audit and batches.
+- MCP server at `/mcp` exposing the same control plane to agent clients.
+- Management auth: OIDC access tokens (JWKS-verified) or dedicated
+  `sk-mg-` management tokens with `manage:read` / `manage:write` scopes.
 - OIDC authorization code + PKCE; one-time CLI bootstrap for the first admin.
 - Router policy: capability filtering, priority order, fallback on retryable
   upstream errors, timeout and per-deployment OpenAI-compatible SSE + native
@@ -106,6 +111,46 @@ curl http://127.0.0.1:8080/v1/messages \
   -H "Content-Type: application/json" \
   -d '{"model":"gemma-2","max_tokens":64,"messages":[{"role":"user","content":"hello"}]}'
 ```
+
+### Management API and MCP
+
+The control plane is admin-only. Create a management token on the Settings page
+or from the CLI:
+
+```sh
+cargo run -p inference-server -- admin management-token create \
+  --email you@example.com --name laptop --expires-days 90
+```
+
+The token is printed once and starts with `sk-mg-`. Use it against the JSON API:
+
+```sh
+curl http://127.0.0.1:8080/manage/v1/providers \
+  -H "Authorization: Bearer sk-mg-..."
+
+curl http://127.0.0.1:8080/manage/v1/providers \
+  -H "Authorization: Bearer sk-mg-..." \
+  -H "Content-Type: application/json" \
+  -d '{"name":"rocket","kind":"openai","base_url":"http://127.0.0.1:8383/v1"}'
+```
+
+An OIDC access token from HomeID works in the same `Authorization: Bearer`
+header. ID tokens are rejected. The server caches the issuer JWKS and uses
+`INFERENCE_OIDC_AUDIENCE` (default: the OIDC client id) for the audience check.
+
+MCP clients connect to `http://127.0.0.1:8080/mcp` over Streamable HTTP. The
+transport is stateless; each request must carry the bearer token. Protected
+resource metadata is published at
+`/.well-known/oauth-protected-resource/mcp`. HomeID does not support dynamic
+client registration, so use a manually registered client or a management token.
+
+```sh
+claude mcp add --transport http inference-router http://127.0.0.1:8080/mcp \
+  --header "Authorization: Bearer sk-mg-..."
+```
+
+See [docs/management-api.md](docs/management-api.md) for the endpoint list and
+tool names.
 
 ### Async batch
 
@@ -219,8 +264,11 @@ Postgres-backed tests use the schema `DATABASE_URL`; the defaults match
   worker crash while an item is `running` needs a future lease/reaper.
 - Request bodies are logged only for non-streaming responses plus streamed text;
   tool-call and reasoning deltas are not reconstructed in body logs.
-- A public management JSON API is not part of this scope. The UI calls the same
-  service/repository layer a future API would use.
+- HomeID has no dynamic client registration, so MCP clients that require
+  automatic OAuth client registration must use a manually registered client or
+  an `sk-mg-` management token.
+- MCP `tools/list` shows write tools to read-only management tokens; the calls
+  themselves are rejected.
 
 ## License
 

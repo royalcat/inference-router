@@ -1,7 +1,8 @@
 # Compatibility matrix
 
 The inference surface follows OpenAI/OpenRouter where those APIs exist. Anthropic
-Messages is a first-class adapter. Management is UI-only in this scope.
+Messages is a first-class adapter. Management is a separate admin-only JSON API
+and MCP surface; it does not follow OpenRouter.
 
 | Surface | Route | Status | Notes |
 |---|---|---|---|
@@ -24,8 +25,9 @@ Messages is a first-class adapter. Management is UI-only in this scope.
 | Native Ollama server | `/api/version`, `/api/tags`, `/api/show`, `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings` | Done | NDJSON streaming; same API-token auth |
 | Ollama upstream provider | `ProviderKind::Ollama` | Done | `/api/chat`, `/api/embed`, `/api/tags`; images base64 only |
 | Ollama management | `pull`, `create`, `delete`, `push`, `blobs` | Not implemented | 501 by design |
-| Management API | — | Not exposed | Topcoat UI only |
-| OpenRouter credits/key | — | Not exposed | Management UI only |
+| Management API | `/manage/v1/*` | Done | Admin-only; OIDC access token or `sk-mg-` token |
+| Management MCP | `/mcp` | Done | Stateless Streamable HTTP; same admin credentials |
+| OpenRouter credits/key | — | Not exposed | Management UI/API only |
 | OpenRouter generation | `/api/v1/generation` | Not implemented | Future |
 
 ## Known fidelity limits

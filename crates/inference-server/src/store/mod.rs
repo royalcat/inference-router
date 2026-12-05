@@ -63,7 +63,7 @@ pub struct OidcStateRecord {
     pub redirect_to: String,
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
 pub struct ApiTokenRecord {
     pub id: Uuid,
     pub user_id: Uuid,
@@ -73,9 +73,13 @@ pub struct ApiTokenRecord {
     pub allowed_models: Option<Vec<String>>,
     pub log_mode: String,
     pub sample_rate: f64,
+    #[serde(with = "time::serde::rfc3339::option")]
     pub expires_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
     pub last_used_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
     pub revoked_at: Option<OffsetDateTime>,
 }
 
@@ -87,6 +91,36 @@ pub struct TokenAuthRecord {
     pub allowed_models: Option<Vec<String>>,
     pub log_mode: String,
     pub sample_rate: f64,
+    pub email: String,
+    pub role: String,
+    pub prefix: String,
+    pub expires_at: Option<OffsetDateTime>,
+    pub revoked_at: Option<OffsetDateTime>,
+    pub disabled: bool,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
+pub struct ManagementTokenRecord {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub name: String,
+    pub prefix: String,
+    pub scopes: Vec<String>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub expires_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_used_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub revoked_at: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ManagementTokenAuthRecord {
+    pub token_id: Uuid,
+    pub user_id: Uuid,
+    pub scopes: Vec<String>,
     pub email: String,
     pub role: String,
     pub prefix: String,
@@ -196,6 +230,67 @@ pub struct DashboardStats {
     pub active_tokens: i64,
 }
 
+#[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
+pub struct AuditRecord {
+    pub id: Uuid,
+    pub actor_user_id: Option<Uuid>,
+    pub action: String,
+    pub target: Option<String>,
+    pub detail: Option<Value>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RequestLogFilter {
+    pub limit: i64,
+    pub offset: i64,
+    pub model: Option<String>,
+    pub status: Option<i32>,
+    pub user_id: Option<Uuid>,
+    pub token_id: Option<Uuid>,
+    pub operation: Option<String>,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ManagedRequestRow {
+    pub id: Uuid,
+    pub request_id: String,
+    pub model: String,
+    pub provider: Option<String>,
+    pub operation: String,
+    pub status: i32,
+    pub error_kind: Option<String>,
+    pub error_message: Option<String>,
+    pub latency_ms: i64,
+    pub prompt_tokens: i32,
+    pub completion_tokens: i32,
+    pub total_tokens: i32,
+    pub cost: Option<f64>,
+    pub cancelled: bool,
+    pub user_id: Option<Uuid>,
+    pub token_id: Option<Uuid>,
+    pub token_prefix: Option<String>,
+    pub created_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageGroup {
+    Model,
+    User,
+    Token,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
+pub struct UsageSummaryRecord {
+    pub key: String,
+    pub requests: i64,
+    pub errors: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub cost: f64,
+}
+
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct RecentRequestRecord {
     pub model: String,
@@ -232,7 +327,7 @@ pub struct BatchFileRecord {
     pub expires_at: Option<OffsetDateTime>,
 }
 
-#[derive(Debug, Clone, sqlx::FromRow)]
+#[derive(Debug, Clone, sqlx::FromRow, serde::Serialize)]
 pub struct BatchJobRecord {
     pub id: Uuid,
     pub user_id: Uuid,
@@ -246,8 +341,11 @@ pub struct BatchJobRecord {
     pub request_counts: Value,
     pub metadata: Option<Value>,
     pub cancel_requested: bool,
+    #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339::option")]
     pub started_at: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339::option")]
     pub completed_at: Option<OffsetDateTime>,
 }
 
@@ -298,6 +396,13 @@ pub trait Store: Send + Sync {
 
     // Users, OIDC and sessions.
     async fn user_by_email(&self, email: &str) -> StoreResult<Option<UserRecord>>;
+    async fn user_by_id(&self, id: Uuid) -> StoreResult<Option<UserRecord>>;
+    async fn list_users(&self) -> StoreResult<Vec<UserRecord>>;
+    async fn user_by_oidc_link(
+        &self,
+        issuer: &str,
+        subject: &str,
+    ) -> StoreResult<Option<UserRecord>>;
     async fn user_count(&self) -> StoreResult<i64>;
     async fn insert_user(&self, user: &UserRecord) -> StoreResult<()>;
     async fn update_user_login(&self, id: Uuid, name: &str) -> StoreResult<()>;
@@ -343,14 +448,40 @@ pub trait Store: Send + Sync {
         token_id: Uuid,
     ) -> StoreResult<Option<TokenAuthRecord>>;
 
+    // Management tokens.
+    async fn insert_management_token(
+        &self,
+        record: &ManagementTokenRecord,
+        hash: &[u8],
+    ) -> StoreResult<()>;
+    async fn authenticate_management_token(
+        &self,
+        hash: &[u8],
+    ) -> StoreResult<Option<ManagementTokenAuthRecord>>;
+    async fn touch_management_token(&self, token_id: Uuid) -> StoreResult<()>;
+    async fn list_management_tokens(
+        &self,
+        user_id: Option<Uuid>,
+    ) -> StoreResult<Vec<ManagementTokenRecord>>;
+    async fn revoke_management_token(&self, token_id: Uuid) -> StoreResult<()>;
+
     // Catalog.
     async fn list_providers(&self) -> StoreResult<Vec<ProviderRecord>>;
+    async fn get_provider(&self, id: Uuid) -> StoreResult<Option<ProviderRecord>>;
     async fn insert_provider(&self, record: &ProviderRecord) -> StoreResult<()>;
+    async fn update_provider(&self, record: &ProviderRecord) -> StoreResult<()>;
+    async fn delete_provider(&self, id: Uuid) -> StoreResult<()>;
     async fn set_provider_enabled(&self, id: Uuid, enabled: bool) -> StoreResult<()>;
     async fn list_models(&self) -> StoreResult<Vec<ModelRecord>>;
+    async fn get_model(&self, id: &str) -> StoreResult<Option<ModelRecord>>;
     async fn insert_model(&self, record: &ModelRecord) -> StoreResult<()>;
+    async fn update_model(&self, record: &ModelRecord) -> StoreResult<()>;
+    async fn delete_model(&self, id: &str) -> StoreResult<()>;
     async fn list_deployments(&self) -> StoreResult<Vec<DeploymentRecord>>;
+    async fn get_deployment(&self, id: Uuid) -> StoreResult<Option<DeploymentRecord>>;
     async fn insert_deployment(&self, record: &DeploymentRecord) -> StoreResult<()>;
+    async fn update_deployment(&self, record: &DeploymentRecord) -> StoreResult<()>;
+    async fn delete_deployment(&self, id: Uuid) -> StoreResult<()>;
 
     // Logs, usage and audit.
     async fn record_request(&self, record: &RequestLogRecord) -> StoreResult<()>;
@@ -358,12 +489,24 @@ pub trait Store: Send + Sync {
     async fn dashboard_stats(&self) -> StoreResult<DashboardStats>;
     async fn recent_requests(&self, limit: i64) -> StoreResult<Vec<RecentRequestRecord>>;
     async fn request_logs(&self, limit: i64) -> StoreResult<Vec<RequestLogRow>>;
+    async fn request_logs_filtered(
+        &self,
+        filter: &RequestLogFilter,
+    ) -> StoreResult<Vec<ManagedRequestRow>>;
+    async fn usage_summary(
+        &self,
+        since: OffsetDateTime,
+        group: UsageGroup,
+        limit: i64,
+    ) -> StoreResult<Vec<UsageSummaryRecord>>;
     async fn audit(
         &self,
         actor: Option<Uuid>,
         action: &str,
         target: Option<&str>,
+        detail: Option<&Value>,
     ) -> StoreResult<()>;
+    async fn recent_audit(&self, limit: i64, offset: i64) -> StoreResult<Vec<AuditRecord>>;
 
     // Batch.
     async fn insert_batch_file(&self, record: &BatchFileRecord) -> StoreResult<()>;
@@ -377,7 +520,14 @@ pub trait Store: Send + Sync {
     ) -> StoreResult<()>;
     async fn get_batch_job(&self, user_id: Uuid, id: Uuid) -> StoreResult<Option<BatchJobRecord>>;
     async fn list_batch_jobs(&self, user_id: Uuid) -> StoreResult<Vec<BatchJobRecord>>;
+    async fn list_all_batch_jobs(
+        &self,
+        limit: i64,
+        offset: i64,
+    ) -> StoreResult<Vec<BatchJobRecord>>;
+    async fn get_batch_job_any(&self, id: Uuid) -> StoreResult<Option<BatchJobRecord>>;
     async fn cancel_batch_job(&self, user_id: Uuid, id: Uuid) -> StoreResult<()>;
+    async fn cancel_batch_job_any(&self, id: Uuid) -> StoreResult<()>;
     async fn claim_batch_items(&self, limit: i64) -> StoreResult<Vec<ClaimedBatchItem>>;
     async fn complete_batch_item(
         &self,

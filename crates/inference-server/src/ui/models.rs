@@ -11,8 +11,9 @@ use uuid::Uuid;
 
 use inference_api::types::Capabilities;
 
+use crate::manage::service::{Actor, CreateDeployment, CreateModel};
 use crate::sessions::{oops, require_admin};
-use crate::ui::{WebApp, audit, page_error};
+use crate::ui::{WebApp, page_error};
 
 #[derive(Debug, Deserialize)]
 pub struct ModelForm {
@@ -346,27 +347,27 @@ pub async fn create_model(cx: &Cx, Form(form): Form<ModelForm>) -> Result<()> {
         &form.json_mode,
         &form.reasoning,
     );
-    app.store
-        .insert_model(&crate::store::ModelRecord {
-            id: id.to_string(),
-            name: form.name.trim().to_string(),
-            description: None,
-            context_length: form
-                .context_length
-                .filter(|value| *value > 0)
-                .map(|value| value as i32),
-            max_completion_tokens: None,
-            pricing: None,
-            capabilities: serde_json::to_value(capabilities).unwrap_or_default(),
-            supported_parameters: Vec::new(),
-            policy: serde_json::json!({}),
-            enabled: true,
-            created_at: time::OffsetDateTime::now_utc(),
-        })
+    app.control
+        .create_model(
+            Actor::ui(Some(user.user_id)),
+            CreateModel {
+                id: id.to_string(),
+                name: form.name.trim().to_string(),
+                description: None,
+                context_length: form
+                    .context_length
+                    .filter(|value| *value > 0)
+                    .map(|value| value as i32),
+                max_completion_tokens: None,
+                pricing: None,
+                capabilities,
+                supported_parameters: None,
+                policy: None,
+                enabled: Some(true),
+            },
+        )
         .await
-        .map_err(oops)?;
-    audit(&app.store, Some(user.user_id), "model.created", Some(id)).await;
-    app.reload().await;
+        .map_err(|error| page_error(&error.message))?;
     Err(redirect("/models").into())
 }
 
@@ -389,30 +390,23 @@ pub async fn create_deployment(cx: &Cx, Form(form): Form<DeploymentForm>) -> Res
         &form.json_mode,
         &form.reasoning,
     );
-    app.store
-        .insert_deployment(&crate::store::DeploymentRecord {
-            id: Uuid::now_v7(),
-            model_id: form.model_id.clone(),
-            provider_id: form.provider_id,
-            upstream_model: form.upstream_model.trim().to_string(),
-            weight: form.weight.unwrap_or(1).max(1) as i32,
-            priority: form.priority.unwrap_or(0) as i32,
-            capabilities: serde_json::to_value(capabilities).unwrap_or_default(),
-            pricing: None,
-            timeout_ms: None,
-            enabled: true,
-            created_at: time::OffsetDateTime::now_utc(),
-        })
+    app.control
+        .create_deployment(
+            Actor::ui(Some(user.user_id)),
+            CreateDeployment {
+                model_id: form.model_id.clone(),
+                provider_id: form.provider_id,
+                upstream_model: form.upstream_model.trim().to_string(),
+                weight: form.weight.map(|value| value.max(1) as i32),
+                priority: form.priority.map(|value| value as i32),
+                capabilities,
+                pricing: None,
+                timeout_ms: None,
+                enabled: Some(true),
+            },
+        )
         .await
-        .map_err(oops)?;
-    audit(
-        &app.store,
-        Some(user.user_id),
-        "deployment.created",
-        Some(&form.model_id),
-    )
-    .await;
-    app.reload().await;
+        .map_err(|error| page_error(&error.message))?;
     Err(redirect("/models").into())
 }
 
