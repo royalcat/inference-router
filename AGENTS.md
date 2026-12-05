@@ -44,8 +44,8 @@ Current implementation status:
 - Providers: OpenAI-compatible, SystemOne, native Ollama. Anthropic hosting is
   complete, but the router-side Anthropic provider client is not wired.
 - Storage: Postgres and the in-process Turso engine, both behind `Store`.
-- UI: dashboard, models, providers, tokens, requests, batches, settings, login,
-  bootstrap.
+- UI: dashboard, models (with create, edit, toggle and delete),
+  providers, tokens, requests, batches, settings, login, bootstrap.
 - Auth: OIDC authorization code + PKCE, sessions, one-time bootstrap links,
   hashed per-user API tokens.
 - Management API: admin-only JSON control plane at `/manage/v1`, authenticated
@@ -309,6 +309,15 @@ canonical `ToolCall`s with synthesized IDs. A 200 response containing an
 - The Tokens page renders a per-row logging selector for active tokens and a
   badge for revoked/expired ones. `POST /tokens/logging` calls
   `ControlPlane::update_api_token_logging` and audits `token.logging_updated`.
+- Models and deployments are edited on dedicated pages:
+  `/models/edit?model=...` and `/models/deployments/edit?id=...`. The model id
+  is a query parameter because ids may contain `/`. Both are explicit
+  `#[page]` paths and must stay registered in `ui::router_with_assets`. The
+  pages host delete as well; a model with deployments cannot be deleted. Model
+  and deployment tables have per-row enable/disable toggles. The edit forms
+  cover name, context/completion limits, capabilities, status and the model
+  routing policy; description, pricing, supported parameters and deployment
+  pricing remain REST/MCP-only so the UI never silently rewrites them.
 - `/requests` always filters by the signed-in user, admins included. Rows link
   to `GET /requests/{request_id}`, which is owner-only (404 otherwise) and shows
   metadata plus captured request/response bodies. Global request metadata stays
