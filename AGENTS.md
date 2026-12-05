@@ -368,6 +368,28 @@ docker compose --profile turso up --build # server-turso on 18081 + volume
 The Docker image stages the Topcoat bundle next to the binary and runs as
 non-root. Turso data is `/data/router.db` in the `server-turso` profile.
 
+- `.github/workflows/docker-image.yaml` builds `linux/amd64` and `linux/arm64`
+  and publishes `ghcr.io/royalcat/inference-router` on `master` and `v*.*.*`
+  tags. Pull requests build with `push: false`; `latest` follows `master`.
+- The builder always runs on `$BUILDPLATFORM`; `tonistiigi/xx` cross-compiles
+  the Rust and C code for `$TARGETPLATFORM`. QEMU only runs the runtime stage's
+  `apt-get`, never the build. The target triple, linker and `CC`/`CXX`/`AR` are
+  pinned in `.cargo/config.toml` because `topcoat asset bundle` runs its own
+  `cargo build`.
+- Keep `topcoat-cli` in the Dockerfile at the `topcoat` crate version (0.12.1).
+  The CLI builds the binary and writes the bundle; do not add a second
+  `cargo build` afterwards or the embedded asset IDs can stop matching.
+- The dependency warm layer copies only manifests and stub sources. Add any new
+  workspace member to that COPY/stub list, or its dependencies rebuild on every
+  source change. `COPY` preserves host mtimes, so the `touch` step after the
+  real source copy is required; without it Cargo can reuse the empty stub rlibs.
+- `PKG_CONFIG_LIBDIR` contains only the target multiarch directory so host `.pc`
+  files cannot leak into the cross link.
+- amd64 and arm64 are the supported image platforms. riscv64 is not built:
+  `aws-lc-sys` has no pregenerated bindings there (it would need `bindgen`) and
+  `ring` support is unverified.
+- `docker build .` remains supported and builds the host platform.
+
 ## Security
 
 - API tokens: `sk-ir-...`, SHA-256 hash at rest, prefix displayed, shown once.

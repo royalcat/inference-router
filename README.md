@@ -241,6 +241,25 @@ The in-process engine takes an exclusive file lock. Run the bootstrap command
 before starting the Turso server (or stop the server first); it cannot open the
 same file from a second process while the server is running.
 
+## Docker
+
+Multi-arch images (`linux/amd64`, `linux/arm64`) are published to GitHub
+Container Registry by `.github/workflows/docker-image.yaml` on pushes to
+`master` and version tags (`v*.*.*`). Pull requests build the image without
+publishing it.
+
+```sh
+docker pull ghcr.io/royalcat/inference-router:latest
+docker run --rm -p 8080:8080 \
+  -e DATABASE_URL=turso:/data/router.db \
+  -e INFERENCE_MASTER_KEY=... \
+  -v inference-data:/data \
+  ghcr.io/royalcat/inference-router:latest
+```
+
+The image stages the Topcoat bundle next to the binary and runs as non-root
+(UID 10001). `docker compose up --build` still builds the image from source.
+
 ## Development
 
 ```sh
