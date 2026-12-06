@@ -4,7 +4,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use time::OffsetDateTime;
 use topcoat::context::Cx;
-use topcoat::router::error::redirect;
+use topcoat::router::error::see_other;
 use topcoat::{Result, session};
 use uuid::Uuid;
 
@@ -54,7 +54,7 @@ pub async fn current(cx: &Cx, store: &Arc<dyn Store>) -> Result<Option<CurrentUs
 pub async fn require(cx: &Cx, store: &Arc<dyn Store>) -> Result<CurrentUser> {
     match current(cx, store).await? {
         Some(user) => Ok(user),
-        None => Err(redirect("/login").into()),
+        None => Err(see_other("/login").into()),
     }
 }
 

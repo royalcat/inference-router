@@ -6,7 +6,7 @@ use topcoat::Result;
 use topcoat::context::{Cx, context};
 use topcoat::icon;
 use topcoat::router::content::{Form, Html};
-use topcoat::router::error::redirect;
+use topcoat::router::error::see_other;
 use topcoat::router::{page, route};
 use topcoat::view::{View, attributes, component, view};
 use uuid::Uuid;
@@ -117,7 +117,7 @@ pub async fn revoke_management_token(
         .revoke_management_token(Actor::ui(Some(user.user_id)), form.id)
         .await
         .map_err(|error| page_error(&error.message))?;
-    Err(redirect("/settings").into())
+    Err(see_other("/settings").into())
 }
 
 async fn render(cx: &Cx, created: Option<String>, error: Option<String>) -> Result<impl View> {

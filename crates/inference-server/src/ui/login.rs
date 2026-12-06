@@ -4,7 +4,7 @@ use topcoat::Result;
 use topcoat::context::{Cx, context};
 use topcoat::icon;
 use topcoat::router::content::Html;
-use topcoat::router::error::redirect;
+use topcoat::router::error::see_other;
 use topcoat::router::{page, query_params, route};
 use topcoat::view::{View, attributes, class, view};
 
@@ -35,7 +35,7 @@ pub struct CallbackQuery {
 async fn page(cx: &Cx) -> Result<impl View> {
     let app = context::<WebApp>(cx);
     if current(cx, &app.store).await?.is_some() {
-        return Err(redirect("/").into());
+        return Err(see_other("/").into());
     }
     let sso = app.oidc.is_some();
     Ok(view! {
@@ -118,7 +118,7 @@ pub async fn bootstrap_login(cx: &Cx) -> Result<Html<String>> {
         .await;
     };
     sessions::start(cx, &app.store, user_id).await?;
-    Err(redirect("/").into())
+    Err(see_other("/").into())
 }
 
 #[route(GET "/auth/oidc/start")]
@@ -131,7 +131,7 @@ pub async fn oidc_start(cx: &Cx) -> Result<()> {
         .begin(&app.store, "/")
         .await
         .map_err(|error| page_error(&error.to_string()))?;
-    Err(redirect(url.as_str()).into())
+    Err(see_other(url.as_str()).into())
 }
 
 #[route(GET "/auth/oidc/callback")]
@@ -173,7 +173,7 @@ pub async fn oidc_callback(cx: &Cx) -> Result<Html<String>> {
         Err(message) => Some(message),
     };
     if let Some(target) = target {
-        return Err(redirect(target).into());
+        return Err(see_other(target).into());
     }
 
     let message = failure.unwrap_or_else(|| "Sign-in failed.".to_string());
@@ -211,5 +211,5 @@ pub async fn oidc_callback(cx: &Cx) -> Result<Html<String>> {
 pub async fn logout(cx: &Cx) -> Result<()> {
     let app = context::<WebApp>(cx);
     sessions::stop(cx, &app.store).await?;
-    Err(redirect("/login").into())
+    Err(see_other("/login").into())
 }

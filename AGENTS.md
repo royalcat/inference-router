@@ -298,6 +298,12 @@ canonical `ToolCall`s with synthesized IDs. A 200 response containing an
   font means adding another `.font(...)` call.
 - `#[page]` returns `View`; `#[route]` returns `IntoResponse`. Use
   `render_html` for a view from a route, or return `Result<()>` for a redirect.
+- Browser form POST handlers must finish with `see_other` (HTTP 303), never
+  `topcoat::router::error::redirect`. `redirect` is a 307: browsers replay the
+  POST body against the target, which yields bogus
+  `invalid form value: missing field ...` errors and can duplicate writes when
+  the target is another create handler. `SeeOther` also works for GET
+  navigation, so use it for every UI redirect.
 - Topcoat assets must be staged next to the binary:
   `topcoat asset bundle --package inference-server`.
 - The dashboard's top-model bars use the existing `usage_summary` call; there is

@@ -5,7 +5,7 @@ use serde::Deserialize;
 use topcoat::Result;
 use topcoat::context::{Cx, context};
 use topcoat::router::content::Form;
-use topcoat::router::error::{not_found, redirect};
+use topcoat::router::error::{not_found, see_other};
 use topcoat::router::{page, query_params, route};
 use topcoat::view::{View, attributes, component, view};
 use uuid::Uuid;
@@ -999,7 +999,7 @@ pub async fn create_model(cx: &Cx, Form(form): Form<ModelForm>) -> Result<()> {
         )
         .await
         .map_err(|error| page_error(&error.message))?;
-    Err(redirect("/models").into())
+    Err(see_other("/models").into())
 }
 
 #[route(POST "/models/deployments")]
@@ -1038,7 +1038,7 @@ pub async fn create_deployment(cx: &Cx, Form(form): Form<DeploymentForm>) -> Res
         )
         .await
         .map_err(|error| page_error(&error.message))?;
-    Err(redirect("/models").into())
+    Err(see_other("/models").into())
 }
 
 #[route(POST "/models/update")]
@@ -1082,7 +1082,7 @@ pub async fn update_model(cx: &Cx, Form(form): Form<ModelEditForm>) -> Result<()
         )
         .await
         .map_err(|error| page_error(&error.message))?;
-    Err(redirect("/models").into())
+    Err(see_other("/models").into())
 }
 
 #[route(POST "/models/toggle")]
@@ -1104,7 +1104,7 @@ pub async fn toggle_model(cx: &Cx, Form(form): Form<ModelToggleForm>) -> Result<
         )
         .await
         .map_err(|error| page_error(&error.message))?;
-    Err(redirect("/models").into())
+    Err(see_other("/models").into())
 }
 
 #[route(POST "/models/delete")]
@@ -1119,7 +1119,7 @@ pub async fn delete_model(cx: &Cx, Form(form): Form<ModelDeleteForm>) -> Result<
         .delete_model(Actor::ui(Some(user.user_id)), model_id)
         .await
         .map_err(|error| page_error(&error.message))?;
-    Err(redirect("/models").into())
+    Err(see_other("/models").into())
 }
 
 #[route(POST "/models/deployments/update")]
@@ -1158,7 +1158,7 @@ pub async fn update_deployment(cx: &Cx, Form(form): Form<DeploymentEditForm>) ->
         )
         .await
         .map_err(|error| page_error(&error.message))?;
-    Err(redirect("/models").into())
+    Err(see_other("/models").into())
 }
 
 #[route(POST "/models/deployments/toggle")]
@@ -1176,7 +1176,7 @@ pub async fn toggle_deployment(cx: &Cx, Form(form): Form<DeploymentToggleForm>) 
         )
         .await
         .map_err(|error| page_error(&error.message))?;
-    Err(redirect("/models").into())
+    Err(see_other("/models").into())
 }
 
 #[route(POST "/models/deployments/delete")]
@@ -1187,7 +1187,7 @@ pub async fn delete_deployment(cx: &Cx, Form(form): Form<DeploymentDeleteForm>) 
         .delete_deployment(Actor::ui(Some(user.user_id)), form.id)
         .await
         .map_err(|error| page_error(&error.message))?;
-    Err(redirect("/models").into())
+    Err(see_other("/models").into())
 }
 
 fn parse_policy_kind(value: &str) -> Result<PolicyKind> {

@@ -4,7 +4,7 @@ use serde::Deserialize;
 use topcoat::Result;
 use topcoat::context::{Cx, context};
 use topcoat::router::content::Form;
-use topcoat::router::error::redirect;
+use topcoat::router::error::see_other;
 use topcoat::router::{page, route};
 use topcoat::view::{View, attributes, view};
 use uuid::Uuid;
@@ -275,7 +275,7 @@ pub async fn create(cx: &Cx, Form(form): Form<ProviderForm>) -> Result<()> {
         )
         .await
         .map_err(|error| page_error(&error.message))?;
-    Err(redirect("/providers").into())
+    Err(see_other("/providers").into())
 }
 
 #[route(POST "/providers/toggle")]
@@ -294,5 +294,5 @@ pub async fn toggle(cx: &Cx, Form(form): Form<ToggleForm>) -> Result<()> {
         )
         .await
         .map_err(|error| page_error(&error.message))?;
-    Err(redirect("/providers").into())
+    Err(see_other("/providers").into())
 }

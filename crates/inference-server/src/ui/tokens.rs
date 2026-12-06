@@ -8,7 +8,7 @@ use topcoat::Result;
 use topcoat::context::{Cx, context};
 use topcoat::icon;
 use topcoat::router::content::{Form, Html};
-use topcoat::router::error::redirect;
+use topcoat::router::error::see_other;
 use topcoat::router::{page, route};
 use topcoat::view::{View, attributes, component, view};
 
@@ -169,7 +169,7 @@ pub async fn update_logging(cx: &Cx, Form(form): Form<LoggingForm>) -> Result<Ht
         )
         .await
     {
-        Ok(_) => Err(redirect(format!("/tokens#token-{}", form.id)).into()),
+        Ok(_) => Err(see_other(format!("/tokens#token-{}", form.id)).into()),
         Err(error) => render_html(render(cx, None, Some(error.message)).await?, cx).await,
     }
 }
@@ -182,7 +182,7 @@ pub async fn revoke(cx: &Cx, Form(form): Form<RevokeTokenForm>) -> Result<()> {
         .revoke_api_token(Actor::ui(Some(user.user_id)), user.user_id, form.id)
         .await
         .map_err(|error| topcoat::Error::msg(error.message))?;
-    Err(redirect("/tokens").into())
+    Err(see_other("/tokens").into())
 }
 
 async fn render(cx: &Cx, created: Option<String>, error: Option<String>) -> Result<impl View> {

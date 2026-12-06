@@ -4,7 +4,7 @@ use serde::Deserialize;
 use topcoat::Result;
 use topcoat::context::{Cx, context};
 use topcoat::router::content::Form;
-use topcoat::router::error::redirect;
+use topcoat::router::error::see_other;
 use topcoat::router::{Body, HeaderValue, page, query_params, response::Response, route};
 use topcoat::view::{View, attributes, view};
 use uuid::Uuid;
@@ -229,5 +229,5 @@ pub async fn cancel(cx: &Cx, Form(form): Form<CancelForm>) -> Result<()> {
         Some(&form.id.to_string()),
     )
     .await;
-    Err(redirect("/batches").into())
+    Err(see_other("/batches").into())
 }
