@@ -19,16 +19,17 @@ use crate::ui::{WebApp, compact, millis, money, relative, thousands};
 #[page("/")]
 pub async fn page(cx: &Cx) -> Result<impl View> {
     let app = context::<WebApp>(cx);
-    require(cx, &app.store).await?;
+    let user = require(cx, &app.store).await?;
+    let admin = user.is_admin();
     let stats = app
         .store
-        .dashboard_stats()
+        .dashboard_stats(Some(user.user_id))
         .await
         .map_err(crate::sessions::oops)?;
     let since = OffsetDateTime::now_utc() - time::Duration::hours(24);
     let top_models = app
         .store
-        .usage_summary(since, UsageGroup::Model, 5)
+        .usage_summary(since, UsageGroup::Model, 5, Some(user.user_id))
         .await
         .map_err(crate::sessions::oops)?;
     let max_requests = top_models
@@ -38,14 +39,19 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
         .max(1);
     let activity = app
         .store
-        .recent_requests(8)
+        .recent_requests(Some(user.user_id), 8)
         .await
         .map_err(crate::sessions::oops)?;
+    let summary_grid = if admin {
+        "mt-4 grid gap-4 lg:grid-cols-[1.2fr_.8fr]"
+    } else {
+        "mt-4"
+    };
 
     Ok(view! {
         page_header(
             title: "Dashboard",
-            description: "Gateway usage for the last 24 hours.",
+            description: "Your gateway usage for the last 24 hours.",
             <a
                 class=(button_variants(ButtonVariant::Outline, ButtonSize::Md))
                 href="/requests"
@@ -65,7 +71,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                 label: "Requests",
                 value: thousands(stats.requests),
                 icon: Some(feather::ACTIVITY),
-                hint: "Across all tokens"
+                hint: "Your calls in the last 24 hours"
             )
             stat_card(
                 label: "Tokens",
@@ -77,26 +83,26 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                 label: "Cost",
                 value: money(stats.cost),
                 icon: Some(feather::DOLLAR_SIGN),
-                hint: "Recorded spend"
+                hint: "Your recorded spend"
             )
             stat_card(
                 label: "Active tokens",
                 value: thousands(stats.active_tokens),
                 icon: Some(feather::KEY),
-                hint: "Not revoked or expired"
+                hint: "Your usable credentials"
             )
         </div>
 
-        <div class="mt-4 grid gap-4 lg:grid-cols-[1.2fr_.8fr]">
+        <div class=(summary_grid)>
             card(
                 card_header(
                     card_title("Top models")
-                    card_description("By requests over the last 24 hours.")
+                    card_description("Your requests over the last 24 hours.")
                 )
                 card_content(
                     if top_models.is_empty() {
                         <p class="py-6 text-center text-sm text-muted-foreground">
-                            "No usage recorded in the last 24 hours."
+                            "You have no usage in the last 24 hours."
                         </p>
                     } else {
                         <div class="space-y-4">
@@ -126,42 +132,36 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     }
                 )
             )
-            card(
-                card_header(
-                    card_title("Catalog")
-                    card_description("The enabled routing graph.")
+            if admin {
+                card(
+                    card_header(
+                        card_title("Catalog")
+                        card_description("Gateway-wide routing graph.")
+                    )
+                    card_content(
+                        <dl class="grid grid-cols-2 gap-4">
+                            <div>
+                                <dt class="text-xs text-muted-foreground">"Virtual models"</dt>
+                                <dd class="mt-1 text-2xl font-semibold tabular-nums">(stats.models)</dd>
+                            </div>
+                            <div>
+                                <dt class="text-xs text-muted-foreground">"Users"</dt>
+                                <dd class="mt-1 text-2xl font-semibold tabular-nums">(stats.users)</dd>
+                            </div>
+                        </dl>
+                        <div class="mt-5 border-t border-border pt-4">
+                            <p class="text-xs text-muted-foreground">"API surfaces"</p>
+                            <div class="mt-2 flex flex-wrap gap-1.5">
+                                for surface in ["/v1", "/api/v1", "/api", "/mcp"] {
+                                    <span class="rounded-md border border-border px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
+                                        (surface)
+                                    </span>
+                                }
+                            </div>
+                        </div>
+                    )
                 )
-                card_content(
-                    <dl class="grid grid-cols-2 gap-4">
-                        <div>
-                            <dt class="text-xs text-muted-foreground">"Virtual models"</dt>
-                            <dd class="mt-1 text-2xl font-semibold tabular-nums">(stats.models)</dd>
-                        </div>
-                        <div>
-                            <dt class="text-xs text-muted-foreground">"Users"</dt>
-                            <dd class="mt-1 text-2xl font-semibold tabular-nums">(stats.users)</dd>
-                        </div>
-                        <div>
-                            <dt class="text-xs text-muted-foreground">"Active tokens"</dt>
-                            <dd class="mt-1 text-2xl font-semibold tabular-nums">(stats.active_tokens)</dd>
-                        </div>
-                        <div>
-                            <dt class="text-xs text-muted-foreground">"Requests"</dt>
-                            <dd class="mt-1 text-2xl font-semibold tabular-nums">(thousands(stats.requests))</dd>
-                        </div>
-                    </dl>
-                    <div class="mt-5 border-t border-border pt-4">
-                        <p class="text-xs text-muted-foreground">"API surfaces"</p>
-                        <div class="mt-2 flex flex-wrap gap-1.5">
-                            for surface in ["/v1", "/api/v1", "/api", "/mcp"] {
-                                <span class="rounded-md border border-border px-2 py-0.5 font-mono text-[11px] text-muted-foreground">
-                                    (surface)
-                                </span>
-                            }
-                        </div>
-                    </div>
-                )
-            )
+            }
         </div>
 
         if activity.is_empty() {
@@ -172,7 +172,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                     description: "Create an API token, then make your first inference call.",
                     <a
                         class=(button_variants(ButtonVariant::Primary, ButtonSize::Sm))
-                        href="/tokens"
+                        href="/tokens#create-token"
                     >
                         "Create a token"
                     </a>
@@ -185,7 +185,7 @@ pub async fn page(cx: &Cx) -> Result<impl View> {
                         <div class="flex items-start justify-between gap-4">
                             <div class="flex flex-col gap-1.5">
                                 card_title("Recent requests")
-                                card_description("The latest calls through the gateway.")
+                                card_description("Your latest calls through the gateway.")
                             </div>
                             <a
                                 class=(button_variants(ButtonVariant::Ghost, ButtonSize::Sm))

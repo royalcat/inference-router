@@ -718,13 +718,16 @@ impl Store for PostgresStore {
         Ok(())
     }
 
-    async fn dashboard_stats(&self) -> StoreResult<DashboardStats> {
+    async fn dashboard_stats(&self, user_id: Option<Uuid>) -> StoreResult<DashboardStats> {
         let (requests, tokens, cost): (i64, i64, f64) = sqlx::query_as(
             r#"select coalesce(sum(requests),0)::bigint as requests,
                       coalesce(sum(prompt_tokens + completion_tokens),0)::bigint as tokens,
                       coalesce(sum(cost),0)::float8 as cost
-               from usage_buckets where bucket > date_trunc('hour', now()) - interval '24 hours'"#,
+               from usage_buckets
+               where bucket > date_trunc('hour', now()) - interval '24 hours'
+                 and ($1::uuid is null or user_id = $1)"#,
         )
+        .bind(user_id)
         .fetch_one(&self.pool)
         .await?;
         let users: i64 = sqlx::query_scalar("select count(*) from users")
@@ -734,8 +737,12 @@ impl Store for PostgresStore {
             .fetch_one(&self.pool)
             .await?;
         let active_tokens: i64 = sqlx::query_scalar(
-            "select count(*) from api_tokens where revoked_at is null and (expires_at is null or expires_at > now())",
+            r#"select count(*) from api_tokens
+               where revoked_at is null
+                 and (expires_at is null or expires_at > now())
+                 and ($1::uuid is null or user_id = $1)"#,
         )
+        .bind(user_id)
         .fetch_one(&self.pool)
         .await?;
         Ok(DashboardStats {
@@ -748,10 +755,18 @@ impl Store for PostgresStore {
         })
     }
 
-    async fn recent_requests(&self, limit: i64) -> StoreResult<Vec<RecentRequestRecord>> {
+    async fn recent_requests(
+        &self,
+        user_id: Option<Uuid>,
+        limit: i64,
+    ) -> StoreResult<Vec<RecentRequestRecord>> {
         Ok(sqlx::query_as(
-            "select model,operation,status,total_tokens,latency_ms,created_at from request_logs order by created_at desc limit $1",
+            r#"select model,operation,status,total_tokens,latency_ms,created_at
+               from request_logs
+               where ($1::uuid is null or user_id = $1)
+               order by created_at desc limit $2"#,
         )
+        .bind(user_id)
         .bind(limit)
         .fetch_all(&self.pool)
         .await?)
@@ -858,6 +873,7 @@ impl Store for PostgresStore {
         since: OffsetDateTime,
         group: UsageGroup,
         limit: i64,
+        user_id: Option<Uuid>,
     ) -> StoreResult<Vec<UsageSummaryRecord>> {
         let key = match group {
             UsageGroup::Model => "model",
@@ -871,12 +887,14 @@ impl Store for PostgresStore {
                       coalesce(sum(prompt_tokens),0)::bigint as prompt_tokens,
                       coalesce(sum(completion_tokens),0)::bigint as completion_tokens,
                       coalesce(sum(cost),0)::float8 as cost
-               from usage_buckets where bucket >= $1
+               from usage_buckets
+               where bucket >= $1 and ($3::uuid is null or user_id = $3)
                group by {key} order by requests desc limit $2"#
         );
         Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(since)
             .bind(limit)
+            .bind(user_id)
             .fetch_all(&self.pool)
             .await?)
     }

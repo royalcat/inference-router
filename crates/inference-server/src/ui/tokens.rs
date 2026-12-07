@@ -16,9 +16,9 @@ use crate::manage::service::Actor;
 use crate::sessions::{oops, require};
 use crate::tokens::{LOG_MODE_BODIES, LOG_MODE_METADATA, LOG_MODE_OFF, TokenRecord, TokenStore};
 use crate::ui::components::{
-    BadgeTone, ButtonSize, ButtonVariant, badge, button, button_variants, card, card_content,
-    card_description, card_header, card_title, page_header, run_status_tone, stat_card, table,
-    table_body, table_cell, table_head, table_header, table_row,
+    BadgeTone, ButtonSize, ButtonVariant, badge, button, card, card_content, card_description,
+    card_header, card_title, modal, page_header, run_status_tone, stat_card, table, table_body,
+    table_cell, table_head, table_header, table_row,
 };
 use crate::ui::icons::feather;
 use crate::ui::{WebApp, compact, manage_error, money, relative, thousands};
@@ -242,16 +242,14 @@ async fn render(cx: &Cx, created: Option<String>, error: Option<String>) -> Resu
         page_header(
             title: "API tokens",
             description: "Tokens authenticate the inference API. Each token has its own logging policy and usage.",
-            <a class=(button_variants(ButtonVariant::Primary, ButtonSize::Sm)) href="#create-token" data-open="create-token">
+            button(
+                variant: ButtonVariant::Primary,
+                size: ButtonSize::Sm,
+                attrs: attributes! { type="button" data-open="create-token" },
                 "Create token"
-            </a>
+            )
         )
 
-        if let Some(error) = error {
-            <div class="mb-4 rounded-lg border border-destructive/40 bg-destructive/5 px-4 py-3 text-sm text-destructive">
-                (error)
-            </div>
-        }
         if let Some(created) = created {
             <section class="mb-4 rounded-xl border border-primary/40 bg-primary/5 p-6">
                 <div class="flex items-start gap-3">
@@ -284,50 +282,6 @@ async fn render(cx: &Cx, created: Option<String>, error: Option<String>) -> Resu
             stat_card(label: "Tokens", value: compact(total_tokens), icon: Some(feather::ZAP), hint: "Prompt and completion")
             stat_card(label: "Cost", value: money(cost), icon: Some(feather::DOLLAR_SIGN), hint: "Recorded spend")
         </div>
-
-        <details id="create-token" class="details-card mt-4 rounded-xl border border-border bg-card">
-            <summary>
-                <div class="min-w-0">
-                    <p class="font-semibold">"Create an API token"</p>
-                    <p class="mt-0.5 text-sm text-muted-foreground">
-                        "Choose its logging policy, model access and lifetime."
-                    </p>
-                </div>
-                <span class=(button_variants(ButtonVariant::Outline, ButtonSize::Sm))>
-                    "Expand"
-                </span>
-            </summary>
-            <div class="px-6 py-6">
-                <form class="grid gap-4 sm:grid-cols-2" method="post" action="/tokens">
-                    <div>
-                        <label class="label" for="name">"Name"</label>
-                        <input class="input" id="name" name="name" placeholder="laptop" required=(true)>
-                    </div>
-                    <div>
-                        <label class="label" for="log_mode">"Request logging"</label>
-                        <select class="input" id="log_mode" name="log_mode">
-                            <option value="metadata">"Metadata"</option>
-                            <option value="bodies">"Metadata and bodies"</option>
-                            <option value="off">"Off"</option>
-                        </select>
-                        <p class="hint">"Metadata stores timings and usage; bodies also stores redacted request and response JSON. Changes apply to new requests."</p>
-                    </div>
-                    <div>
-                        <label class="label" for="allowed_models">"Allowed models"</label>
-                        <input class="input" id="allowed_models" name="allowed_models" placeholder="gemma-2, qwen3">
-                        <p class="hint">"Comma separated. Empty allows every model."</p>
-                    </div>
-                    <div>
-                        <label class="label" for="expires_days">"Expires in days"</label>
-                        <input class="input" id="expires_days" name="expires_days" type="number" min="1" placeholder="never">
-                        <p class="hint">"Empty means the token never expires."</p>
-                    </div>
-                    <div class="sm:col-span-2">
-                        button(variant: ButtonVariant::Primary, attrs: attributes! { type="submit" }, "Create token")
-                    </div>
-                </form>
-            </div>
-        </details>
 
         <div class="mt-4">
             card(
@@ -424,5 +378,45 @@ async fn render(cx: &Cx, created: Option<String>, error: Option<String>) -> Resu
                 }
             )
         </div>
+
+        modal(
+            id: "create-token",
+            title: "Create an API token",
+            description: "Choose its logging policy, model access and lifetime.",
+            auto_open: error.is_some(),
+            if let Some(error) = error {
+                <div class="mb-4 rounded-lg border border-destructive/40 bg-destructive/5 px-4 py-3 text-sm text-destructive">
+                    (error)
+                </div>
+            }
+            <form class="grid gap-4 sm:grid-cols-2" method="post" action="/tokens">
+                <div>
+                    <label class="label" for="token-name">"Name"</label>
+                    <input class="input" id="token-name" name="name" placeholder="laptop" required=(true)>
+                </div>
+                <div>
+                    <label class="label" for="token-log-mode">"Request logging"</label>
+                    <select class="input" id="token-log-mode" name="log_mode">
+                        <option value="metadata">"Metadata"</option>
+                        <option value="bodies">"Metadata and bodies"</option>
+                        <option value="off">"Off"</option>
+                    </select>
+                    <p class="hint">"Metadata stores timings and usage; bodies also stores redacted request and response JSON. Changes apply to new requests."</p>
+                </div>
+                <div>
+                    <label class="label" for="token-allowed-models">"Allowed models"</label>
+                    <input class="input" id="token-allowed-models" name="allowed_models" placeholder="gemma-2, qwen3">
+                    <p class="hint">"Comma separated. Empty allows every model."</p>
+                </div>
+                <div>
+                    <label class="label" for="token-expires-days">"Expires in days"</label>
+                    <input class="input" id="token-expires-days" name="expires_days" type="number" min="1" placeholder="never">
+                    <p class="hint">"Empty means the token never expires."</p>
+                </div>
+                <div class="sm:col-span-2">
+                    button(variant: ButtonVariant::Primary, attrs: attributes! { type="submit" }, "Create token")
+                </div>
+            </form>
+        )
     })
 }

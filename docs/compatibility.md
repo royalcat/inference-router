@@ -4,6 +4,11 @@ The inference surface follows OpenAI/OpenRouter where those APIs exist. Anthropi
 Messages is a first-class adapter. Management is a separate admin-only JSON API
 and MCP surface; it does not follow OpenRouter.
 
+This matrix is the compatibility promise. Everything not listed here may change
+between releases; the project is pre-1.0 and single-instance, so it prefers
+one-time fixes over compatibility code. See
+[ADR 0007](adr/0007-development-and-single-instance-deployment.md).
+
 | Surface | Route | Status | Notes |
 |---|---|---|---|
 | OpenAI models | `GET /v1/models` | Done | Minimal OpenAI projection |

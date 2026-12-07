@@ -416,6 +416,50 @@ pub async fn error_card(
     })
 }
 
+/// A native modal dialog with a header, close button and scrollable body.
+///
+/// Open it with a `data-open="<id>"` trigger. `auto_open` re-opens the dialog
+/// after a form rewrite, for example when a create handler reports an error.
+#[component]
+pub async fn modal(
+    cx: &Cx,
+    #[into] id: String,
+    #[into] title: String,
+    #[default]
+    #[into]
+    description: String,
+    auto_open: bool,
+    #[default] child: Child<'_>,
+) -> Result<impl View> {
+    let title_id = format!("{id}-title");
+    Ok(view! {
+        <dialog
+            id=(id)
+            class="dialog"
+            aria-labelledby=(title_id.clone())
+            data-dialog-auto-open=(auto_open.then_some("true"))
+        >
+            <div class="flex items-start justify-between gap-4 border-b border-border px-6 py-4">
+                <div class="min-w-0">
+                    <h2 id=(title_id) class="text-base font-semibold leading-none">(title)</h2>
+                    if !description.is_empty() {
+                        <p class="mt-1.5 text-sm text-muted-foreground">(description)</p>
+                    }
+                </div>
+                <button
+                    type="button"
+                    data-dialog-close="true"
+                    aria-label="Close"
+                    class="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none"
+                >
+                    icon::icon(data: feather::X, attrs: attributes! { class="size-4" })
+                </button>
+            </div>
+            <div class="max-h-[calc(100vh-10rem)] overflow-y-auto px-6 py-6">(child)</div>
+        </dialog>
+    })
+}
+
 /// A thin progress bar.
 #[component]
 pub async fn progress(cx: &Cx, value: i64, max: i64) -> Result<impl View> {

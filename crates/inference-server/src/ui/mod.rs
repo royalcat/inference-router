@@ -9,10 +9,11 @@ pub mod icons;
 pub mod layout;
 pub mod login;
 pub mod models;
-pub mod providers;
 pub mod requests;
+pub mod routing;
 pub mod settings;
 pub mod tokens;
+pub mod users;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -99,8 +100,8 @@ pub fn router_with_assets(
         .page(not_found)
         .page(dashboard::page)
         .page(requests::detail)
-        .page(models::edit_model)
-        .page(models::edit_deployment)
+        .page(routing::edit_model)
+        .page(routing::edit_deployment)
         .page(login::bootstrap_login)
         .page(login::oidc_callback)
         .route(login::oidc_start)
@@ -108,17 +109,19 @@ pub fn router_with_assets(
         .route(tokens::create)
         .route(tokens::update_logging)
         .route(tokens::revoke)
-        .route(providers::create)
-        .route(providers::toggle)
-        .route(providers::toggle_inline_media)
-        .route(models::create_model)
-        .route(models::update_model)
-        .route(models::toggle_model)
-        .route(models::delete_model)
-        .route(models::create_deployment)
-        .route(models::update_deployment)
-        .route(models::toggle_deployment)
-        .route(models::delete_deployment)
+        .route(routing::create_model)
+        .route(routing::update_model)
+        .route(routing::toggle_model)
+        .route(routing::delete_model)
+        .route(routing::create_deployment)
+        .route(routing::update_deployment)
+        .route(routing::toggle_deployment)
+        .route(routing::delete_deployment)
+        .route(routing::create_provider)
+        .route(routing::toggle_provider)
+        .route(routing::toggle_inline_media)
+        .route(users::update_role)
+        .route(users::update_status)
         .route(batches::download)
         .route(batches::cancel)
         .route(settings::create_management_token)

@@ -36,8 +36,10 @@ function showToast(message){var el=document.createElement('div');el.className='t
 function copyText(value){function done(){showToast('Copied to clipboard')}function fallback(){var area=document.createElement('textarea');area.value=value;area.style.position='fixed';area.style.opacity='0';document.body.appendChild(area);area.select();try{document.execCommand('copy');done()}catch(e){}document.body.removeChild(area)}if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(value).then(done,function(){fallback()})}else{fallback()}}
 document.addEventListener('click',function(event){if(!(event.target instanceof Element)){return}var target=event.target.closest('[data-copy]');if(!target){return}event.preventDefault();copyText(target.getAttribute('data-copy'))});
 document.addEventListener('click',function(event){if(!(event.target instanceof Element)){return}var menu=document.querySelector('details.mobile-menu[open]');if(menu&&!menu.contains(event.target)){menu.removeAttribute('open')}});
-document.addEventListener('click',function(event){if(!(event.target instanceof Element)){return}var trigger=event.target.closest('[data-open]');if(!trigger){return}var target=document.getElementById(trigger.getAttribute('data-open'));if(target&&target.tagName==='DETAILS'){target.open=true}});
-(function(){var id=location.hash.slice(1);if(!id){return}var target=document.getElementById(id);if(target&&target.tagName==='DETAILS'){target.open=true}})();
+document.addEventListener('click',function(event){if(!(event.target instanceof Element)){return}var trigger=event.target.closest('[data-open]');if(!trigger){return}var target=document.getElementById(trigger.getAttribute('data-open'));if(!target){return}if(target.tagName==='DETAILS'){target.open=true}else if(target.tagName==='DIALOG'&&typeof target.showModal==='function'&&!target.open){event.preventDefault();target.showModal()}});
+document.addEventListener('click',function(event){if(!(event.target instanceof Element)){return}var closer=event.target.closest('[data-dialog-close]');if(closer){var dialog=closer.closest('dialog');if(dialog){dialog.close()}return}var dialog=event.target.closest('dialog[open]');if(dialog&&event.target===dialog){dialog.close()}});
+document.querySelectorAll('dialog[data-dialog-auto-open]').forEach(function(dialog){if(!dialog.open&&typeof dialog.showModal==='function'){dialog.showModal()}});
+(function(){var id=location.hash.slice(1);if(!id){return}var target=document.getElementById(id);if(!target){return}if(target.tagName==='DETAILS'){target.open=true}else if(target.tagName==='DIALOG'&&typeof target.showModal==='function'&&!target.open){target.showModal()}})();
 document.addEventListener('submit',function(event){var form=event.target;if(form&&form.matches&&form.matches('[data-confirm]')&&!window.confirm(form.getAttribute('data-confirm'))){event.preventDefault()}});
 "#;
 
@@ -76,37 +78,26 @@ async fn nav_sections(cx: &Cx, #[into] path: String, admin: bool) -> Result<impl
     Ok(view! {
         <div class="space-y-4">
             <div>
-                <p class="nav-label">"Overview"</p>
+                <p class="nav-label">"Workspace"</p>
                 <div class="space-y-1">
                     nav_link(href: "/", label: "Dashboard", icon: feather::LAYOUT, active: path == "/")
+                    nav_link(href: "/models", label: "Models", icon: feather::BOX, active: path.starts_with("/models"))
                     nav_link(href: "/requests", label: "Requests", icon: feather::LIST, active: path.starts_with("/requests"))
-                </div>
-            </div>
-            if admin {
-                <div>
-                    <p class="nav-label">"Routing"</p>
-                    <div class="space-y-1">
-                        nav_link(href: "/models", label: "Models", icon: feather::BOX, active: path.starts_with("/models"))
-                        nav_link(href: "/providers", label: "Providers", icon: feather::SERVER, active: path.starts_with("/providers"))
-                    </div>
-                </div>
-            }
-            <div>
-                <p class="nav-label">"Access"</p>
-                <div class="space-y-1">
                     nav_link(href: "/tokens", label: "API tokens", icon: feather::KEY, active: path.starts_with("/tokens"))
-                </div>
-            </div>
-            <div>
-                <p class="nav-label">"Operations"</p>
-                <div class="space-y-1">
                     nav_link(href: "/batches", label: "Batch jobs", icon: feather::LAYERS, active: path.starts_with("/batches"))
                 </div>
             </div>
             if admin {
                 <div>
+                    <p class="nav-label">"Administration"</p>
+                    <div class="space-y-1">
+                        nav_link(href: "/users", label: "Users", icon: feather::USERS, active: path.starts_with("/users"))
+                    </div>
+                </div>
+                <div>
                     <p class="nav-label">"Configuration"</p>
                     <div class="space-y-1">
+                        nav_link(href: "/routing", label: "Routing", icon: feather::SLIDERS, active: path.starts_with("/routing"))
                         nav_link(href: "/settings", label: "Settings", icon: feather::SETTINGS, active: path.starts_with("/settings"))
                     </div>
                 </div>
@@ -137,17 +128,19 @@ async fn theme_toggle(cx: &Cx) -> Result<impl View> {
 /// "Overview / Dashboard" from the request path.
 fn section(path: &str) -> (&'static str, &'static str) {
     if path == "/" {
-        ("Overview", "Dashboard")
-    } else if path.starts_with("/requests") {
-        ("Overview", "Requests")
+        ("Workspace", "Dashboard")
     } else if path.starts_with("/models") {
-        ("Routing", "Models")
-    } else if path.starts_with("/providers") {
-        ("Routing", "Providers")
+        ("Workspace", "Models")
+    } else if path.starts_with("/requests") {
+        ("Workspace", "Requests")
     } else if path.starts_with("/tokens") {
-        ("Access", "API tokens")
+        ("Workspace", "API tokens")
     } else if path.starts_with("/batches") {
-        ("Operations", "Batch jobs")
+        ("Workspace", "Batch jobs")
+    } else if path.starts_with("/users") {
+        ("Administration", "Users")
+    } else if path.starts_with("/routing") {
+        ("Configuration", "Routing")
     } else if path.starts_with("/settings") {
         ("Configuration", "Settings")
     } else {

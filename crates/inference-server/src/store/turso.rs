@@ -1133,13 +1133,14 @@ impl Store for TursoStore {
         Ok(())
     }
 
-    async fn dashboard_stats(&self) -> StoreResult<DashboardStats> {
+    async fn dashboard_stats(&self, user_id: Option<Uuid>) -> StoreResult<DashboardStats> {
         let conn = self.conn()?;
         let cutoff = now() - 86_400;
+        let user = user_id.map(|value| value.to_string());
         let mut rows = conn
             .query(
-                "select coalesce(sum(requests),0), coalesce(sum(prompt_tokens+completion_tokens),0), coalesce(sum(cost),0) from usage_buckets where bucket > ?1",
-                params![cutoff],
+                "select coalesce(sum(requests),0), coalesce(sum(prompt_tokens+completion_tokens),0), coalesce(sum(cost),0) from usage_buckets where bucket > ?1 and (?2 is null or user_id=?2)",
+                params![cutoff, user.clone()],
             )
             .await?;
         let (requests, tokens, cost) = if let Some(row) = rows.next().await? {
@@ -1152,8 +1153,8 @@ impl Store for TursoStore {
         let active_tokens = {
             let mut rows = conn
                 .query(
-                    "select count(*) from api_tokens where revoked_at is null and (expires_at is null or expires_at > ?1)",
-                    params![now()],
+                    "select count(*) from api_tokens where revoked_at is null and (expires_at is null or expires_at > ?1) and (?2 is null or user_id=?2)",
+                    params![now(), user],
                 )
                 .await?;
             match rows.next().await? {
@@ -1171,12 +1172,17 @@ impl Store for TursoStore {
         })
     }
 
-    async fn recent_requests(&self, limit: i64) -> StoreResult<Vec<RecentRequestRecord>> {
+    async fn recent_requests(
+        &self,
+        user_id: Option<Uuid>,
+        limit: i64,
+    ) -> StoreResult<Vec<RecentRequestRecord>> {
         let conn = self.conn()?;
+        let user = user_id.map(|value| value.to_string());
         let mut rows = conn
             .query(
-                "select model,operation,status,total_tokens,latency_ms,created_at from request_logs order by created_at desc limit ?1",
-                params![limit],
+                "select model,operation,status,total_tokens,latency_ms,created_at from request_logs where (?1 is null or user_id=?1) order by created_at desc limit ?2",
+                params![user, limit],
             )
             .await?;
         let mut records = Vec::new();
@@ -1321,6 +1327,7 @@ impl Store for TursoStore {
         since: OffsetDateTime,
         group: UsageGroup,
         limit: i64,
+        user_id: Option<Uuid>,
     ) -> StoreResult<Vec<UsageSummaryRecord>> {
         let key = match group {
             UsageGroup::Model => "model",
@@ -1334,12 +1341,14 @@ impl Store for TursoStore {
                       coalesce(sum(prompt_tokens),0) as prompt_tokens,
                       coalesce(sum(completion_tokens),0) as completion_tokens,
                       coalesce(sum(cost),0) as cost
-               from usage_buckets where bucket>=?1
+               from usage_buckets
+               where bucket>=?1 and (?3 is null or user_id=?3)
                group by {key} order by requests desc limit ?2"#
         );
         let conn = self.conn()?;
+        let user = user_id.map(|value| value.to_string());
         let mut rows = conn
-            .query(&sql, params![since.unix_timestamp(), limit])
+            .query(&sql, params![since.unix_timestamp(), limit, user])
             .await?;
         let mut records = Vec::new();
         while let Some(row) = rows.next().await? {

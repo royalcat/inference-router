@@ -187,10 +187,43 @@ async fn turso_backend_serves_and_logs_requests() {
     assert_eq!(body["choices"][0]["message"]["content"], "pong");
     assert_eq!(body["usage"]["total_tokens"], 7);
 
-    let stats = store.dashboard_stats().await.unwrap();
+    let user_id = store.list_users().await.unwrap()[0].id;
+    let stats = store.dashboard_stats(Some(user_id)).await.unwrap();
     assert_eq!(stats.requests, 1);
     assert_eq!(stats.tokens, 7);
-    let user_id = store.list_users().await.unwrap()[0].id;
+    let other = store.dashboard_stats(Some(Uuid::now_v7())).await.unwrap();
+    assert_eq!(other.requests, 0);
+    assert_eq!(other.tokens, 0);
+    assert!(
+        store
+            .recent_requests(Some(Uuid::now_v7()), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let global = store.dashboard_stats(None).await.unwrap();
+    assert_eq!(global.requests, 1);
+    let since = time::OffsetDateTime::now_utc() - time::Duration::days(1);
+    let usage = store
+        .usage_summary(
+            since,
+            inference_server::store::UsageGroup::Model,
+            10,
+            Some(user_id),
+        )
+        .await
+        .unwrap();
+    assert!(usage.iter().any(|row| row.key == "turso-model"));
+    let other_usage = store
+        .usage_summary(
+            since,
+            inference_server::store::UsageGroup::Model,
+            10,
+            Some(Uuid::now_v7()),
+        )
+        .await
+        .unwrap();
+    assert!(other_usage.is_empty());
     let logs = store.request_logs(user_id, 10).await.unwrap();
     assert_eq!(logs.len(), 1);
     assert_eq!(logs[0].model, "turso-model");
@@ -474,6 +507,7 @@ async fn turso_management_token_and_catalog_crud() {
             time::OffsetDateTime::now_utc() - time::Duration::days(1),
             inference_server::store::UsageGroup::Model,
             10,
+            None,
         )
         .await
         .unwrap();

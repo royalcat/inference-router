@@ -502,8 +502,12 @@ pub trait Store: Send + Sync {
     // Logs, usage and audit.
     async fn record_request(&self, record: &RequestLogRecord) -> StoreResult<()>;
     async fn add_usage(&self, record: &UsageRecord) -> StoreResult<()>;
-    async fn dashboard_stats(&self) -> StoreResult<DashboardStats>;
-    async fn recent_requests(&self, limit: i64) -> StoreResult<Vec<RecentRequestRecord>>;
+    async fn dashboard_stats(&self, user_id: Option<Uuid>) -> StoreResult<DashboardStats>;
+    async fn recent_requests(
+        &self,
+        user_id: Option<Uuid>,
+        limit: i64,
+    ) -> StoreResult<Vec<RecentRequestRecord>>;
     async fn request_logs(&self, user_id: Uuid, limit: i64) -> StoreResult<Vec<RequestLogRow>>;
     async fn request_log(&self, id: Uuid) -> StoreResult<Option<RequestLogDetail>>;
     async fn request_logs_filtered(
@@ -515,6 +519,7 @@ pub trait Store: Send + Sync {
         since: OffsetDateTime,
         group: UsageGroup,
         limit: i64,
+        user_id: Option<Uuid>,
     ) -> StoreResult<Vec<UsageSummaryRecord>>;
     async fn audit(
         &self,

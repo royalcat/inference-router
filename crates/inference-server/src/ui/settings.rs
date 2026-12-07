@@ -16,7 +16,7 @@ use crate::manage::tokens::{SCOPE_READ, SCOPE_WRITE};
 use crate::sessions::{oops, require_admin};
 use crate::ui::components::{
     BadgeTone, ButtonSize, ButtonVariant, badge, button, card, card_content, card_description,
-    card_header, card_title, page_header, run_status_tone, table, table_body, table_cell,
+    card_header, card_title, modal, page_header, run_status_tone, table, table_body, table_cell,
     table_head, table_header, table_row,
 };
 use crate::ui::icons::feather;
@@ -169,11 +169,6 @@ async fn render(cx: &Cx, created: Option<String>, error: Option<String>) -> Resu
             description: "Runtime configuration. Secrets are never rendered."
         )
 
-        if let Some(error) = error {
-            <div class="mb-4 rounded-lg border border-destructive/40 bg-destructive/5 px-4 py-3 text-sm text-destructive">
-                (error)
-            </div>
-        }
         if let Some(created) = created {
             <section class="mb-4 rounded-xl border border-primary/40 bg-primary/5 p-6">
                 <div class="flex items-start gap-3">
@@ -245,45 +240,18 @@ async fn render(cx: &Cx, created: Option<String>, error: Option<String>) -> Resu
         <div class="mt-4">
             card(
                 card_header(
-                    <div class="flex flex-col gap-1.5">
-                        card_title("Management tokens")
-                        card_description("Admin-only credentials for /manage/v1 and /mcp. Inference tokens are managed separately.")
-                    </div>
-                )
-                card_content(
-                    <details class="rounded-lg border border-border">
-                        <summary class="flex cursor-pointer list-none items-center justify-between gap-3 px-4 py-3 text-sm font-medium focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none [&::-webkit-details-marker]:hidden">
-                            <span class="flex items-center gap-2">
-                                icon::icon(data: feather::PLUS, attrs: attributes! { class="size-4 text-muted-foreground" })
-                                "Create a management token"
-                            </span>
-                            <span class="text-xs text-muted-foreground">"Read or read + write"</span>
-                        </summary>
-                        <div class="border-t border-border px-4 py-4">
-                            <form class="grid gap-4 sm:grid-cols-2" method="post" action="/settings/management-tokens">
-                                <div>
-                                    <label class="label" for="name">"Token name"</label>
-                                    <input class="input" id="name" name="name" placeholder="laptop-cli" required=(true)>
-                                </div>
-                                <div>
-                                    <label class="label" for="expires_days">"Expires in days"</label>
-                                    <input class="input" id="expires_days" name="expires_days" type="number" min="0" value="90">
-                                    <p class="hint">"0 means the token never expires."</p>
-                                </div>
-                                <label class="flex items-center gap-2 text-sm sm:col-span-2">
-                                    <input class="checkbox" type="checkbox" name="read_only">
-                                    "Read-only (no mutations)"
-                                </label>
-                                <div class="sm:col-span-2">
-                                    button(
-                                        variant: ButtonVariant::Primary,
-                                        attrs: attributes! { type="submit" },
-                                        "Create management token"
-                                    )
-                                </div>
-                            </form>
+                    <div class="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                        <div class="flex flex-col gap-1.5">
+                            card_title("Management tokens")
+                            card_description("Admin-only credentials for /manage/v1 and /mcp. Inference tokens are managed separately.")
                         </div>
-                    </details>
+                        button(
+                            variant: ButtonVariant::Outline,
+                            size: ButtonSize::Sm,
+                            attrs: attributes! { type="button" data-open="create-management-token" },
+                            "Create token"
+                        )
+                    </div>
                 )
                 if tokens.is_empty() {
                     card_content(
@@ -382,6 +350,40 @@ async fn render(cx: &Cx, created: Option<String>, error: Option<String>) -> Resu
                     </div>
                 </div>
             )
+        )
+
+        modal(
+            id: "create-management-token",
+            title: "Create a management token",
+            description: "Admin-only access to /manage/v1 and /mcp.",
+            auto_open: error.is_some(),
+            if let Some(error) = error {
+                <div class="mb-4 rounded-lg border border-destructive/40 bg-destructive/5 px-4 py-3 text-sm text-destructive">
+                    (error)
+                </div>
+            }
+            <form class="grid gap-4 sm:grid-cols-2" method="post" action="/settings/management-tokens">
+                <div>
+                    <label class="label" for="management-token-name">"Token name"</label>
+                    <input class="input" id="management-token-name" name="name" placeholder="laptop-cli" required=(true)>
+                </div>
+                <div>
+                    <label class="label" for="management-token-expires">"Expires in days"</label>
+                    <input class="input" id="management-token-expires" name="expires_days" type="number" min="0" value="90">
+                    <p class="hint">"0 means the token never expires."</p>
+                </div>
+                <label class="flex items-center gap-2 text-sm sm:col-span-2">
+                    <input class="checkbox" type="checkbox" name="read_only">
+                    "Read-only (no mutations)"
+                </label>
+                <div class="sm:col-span-2">
+                    button(
+                        variant: ButtonVariant::Primary,
+                        attrs: attributes! { type="submit" },
+                        "Create management token"
+                    )
+                </div>
+            </form>
         )
     })
 }

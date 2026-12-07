@@ -24,14 +24,26 @@ The server is a pure HTTP gateway. Do not link model runtimes (Burn, NPU,
 llama.cpp, etc.) into `inference-server`; those stay in the inference projects
 that implement `Engine`.
 
+## Development assumptions
+
+The project is in development and runs as a single instance with immediate
+in-place updates. The latest build replaces the previous one; there is no
+rolling upgrade and no mixed-version fleet.
+
+- Prefer one-time fixes. Change the code, schema, config or API and update every
+  caller in the same change.
+- Do not add compatibility shims, legacy aliases, dual-read/write paths,
+  deprecation layers or versioned fallbacks for earlier deployments.
+- Keep compatibility only where a current contract needs it: the
+  OpenAI/OpenRouter, Anthropic and native Ollama wire surfaces, the management
+  API/MCP contract, and public `inference-api` items that an active consumer
+  compiles against.
+- Breaking stored data is acceptable when the deployed instance can be migrated
+  or reset in place. Document the required operator step instead of preserving
+  the old shape indefinitely.
+- Remove obsolete compatibility code when touching it.
+
 ## Status
-
-Recent commits:
-
-- `df79201` — initial library, router, Postgres control plane, batch and UI.
-- `e80607c` — documentation of the implemented surface and batch worker.
-- `ad429e0` — native Ollama API/client, Turso backend, MIT license.
-- management JSON API, management tokens and MCP control plane (current).
 
 Current implementation status:
 
@@ -46,8 +58,10 @@ Current implementation status:
 - Provider media inlining: opt-in per provider, covering chat media, file parts,
   provider file ids, multimodal embeddings and SystemOne decisions.
 - Storage: Postgres and the in-process Turso engine, both behind `Store`.
-- UI: dashboard, models (with create, edit, toggle and delete),
-  providers, tokens, requests, batches, settings, login, bootstrap.
+- UI: dashboard (scoped to the signed-in user), read-only model catalog,
+  routing (providers, virtual models and deployments with create, edit, toggle
+  and delete), users, tokens, requests, batches, settings, login, bootstrap.
+  Create flows use native `<dialog>` modals.
 - Auth: OIDC authorization code + PKCE, sessions, one-time bootstrap links,
   hashed per-user API tokens.
 - Management API: admin-only JSON control plane at `/manage/v1`, authenticated
@@ -100,7 +114,16 @@ crates/inference-server/
   src/mcp/               rmcp Streamable HTTP server, tools, resource metadata
   src/observer.rs        request logs + usage buckets
   src/ui/                Topcoat pages, layout, audit helper
-  src/ui/components.rs   shared cards, buttons, badges, stats, tables, empty states
+  src/ui/dashboard.rs    per-user dashboard
+  src/ui/models.rs       read-only enabled-model catalog
+  src/ui/routing.rs      admin providers, virtual models, deployments
+  src/ui/users.rs        admin roles and account status
+  src/ui/tokens.rs       API tokens and per-token logging
+  src/ui/requests.rs     owner-scoped request history and detail
+  src/ui/batches.rs      batch jobs
+  src/ui/settings.rs     runtime config and management tokens
+  src/ui/login.rs        OIDC and bootstrap login
+  src/ui/components.rs   shared cards, buttons, badges, stats, modals, tables
   src/ui/layout.rs       app shell, sidebar/header, theme + copy/confirm scripts
   src/ui/icons.rs        feather icon constants (staged by build.rs)
   src/ui/fonts.rs        bundled Geist font (Fontsource)
@@ -110,6 +133,8 @@ docs/                    architecture, compatibility, ADRs
 ## Rules
 
 - Use English.
+- The project is pre-1.0 and single-instance: prefer one-time fixes over
+  compatibility code, per the development assumptions above.
 - Do not hardcode `$CARGO_TARGET_DIR`; it may be a shared cache.
 - Keep the library free of axum, Postgres, users and UI.
 - All persistence goes through `Store`. Do not add new raw SQL to server modules
@@ -295,7 +320,7 @@ canonical `ToolCall`s with synthesized IDs. A 200 response containing an
   in. The media fetch client never receives provider headers or API keys.
 - Conversion failures fail the request: 400 for bad, blocked, oversized or
   wrong-MIME input; retryable upstream errors for network and 5xx failures.
-- The setting is exposed in the provider UI, `/manage/v1/providers` and MCP.
+- The setting is exposed in the Routing page, `/manage/v1/providers` and MCP.
   `INFERENCE_FILES_MAX_BODY_BYTES` only changes the `/v1/files` HTTP cap; the
   batch store still enforces its 64 MiB file limit, and startup warns when the
   configured HTTP cap is wider than that.
@@ -342,20 +367,27 @@ canonical `ToolCall`s with synthesized IDs. A 200 response containing an
 
 - Topcoat 0.12 owns pages, sessions, cookies and assets. The axum inference
   router is mounted with `TowerRoute`.
+- UI route map: `/` dashboard, `/models` catalog, `/routing` admin
+  providers/models/deployments, `/routing/models/edit`, `/routing/deployments/edit`,
+  `/users`, `/tokens`, `/requests`, `/requests/{id}`, `/batches`, `/settings`,
+  plus login/bootstrap routes. The old `/providers` and `/models/edit` routes do
+  not exist; there are no compatibility redirects.
 - UI style: `styles.css` holds a neutral, refinery-inspired token set (light
   `:root`, dark `.dark`). Dark is the default; `layout.rs` applies the stored
   choice before first paint and the sidebar/mobile menu toggle persists it under
   `inference-router-theme`. Use tokens (`bg-card`, `text-muted-foreground`,
   `border-border`, `bg-sidebar`, ...), never raw colors, in markup.
 - Shared UI pieces live in `src/ui/components.rs` (`card`, `page_header`,
-  `stat_card`, `badge`, `button`, `table*`, `empty_state`, `progress`). Pages
-  should use these instead of the old `oc-table`/`btn btn-*`/`page-title`
+  `stat_card`, `badge`, `button`, `modal`, `table*`, `empty_state`, `progress`).
+  Pages should use these instead of the old `oc-table`/`btn btn-*`/`page-title`
   classes. `src/ui/layout.rs` owns the sidebar, header, theme toggle and auth
-  shell; admin-only nav entries are hidden for non-admins.
+  shell; admin-only nav entries are hidden for non-admins. The sidebar splits
+  the user workspace from the admin Administration/Configuration groups.
 - Icons come from the staged feather set (`src/ui/icons.rs`); the `<script>`
   block in `layout.rs` provides delegated `data-copy`, `data-confirm`, `data-open`
-  (opens a target `<details>`), mobile-menu outside-click and toast behaviour.
-  Do not add inline `onclick` handlers for those.
+  (opens a target `<dialog>` or `<details>`), `data-dialog-close`,
+  `data-dialog-auto-open`, mobile-menu outside-click and toast behaviour. Do not
+  add inline `onclick` handlers for those.
 - Topcoat features `icon-iconify` and `font-fontsource` are enabled. `build.rs`
   stages feather; `topcoat asset bundle` also downloads the bundled Geist faces.
   The first build therefore needs network access.
@@ -376,6 +408,11 @@ canonical `ToolCall`s with synthesized IDs. A 200 response containing an
   `Err(rewrite(path, Body::empty()).method(Method::GET).with(FlashValue).into())`,
   then the page reads `try_context::<FlashValue>(cx)`. This keeps the layout,
   avoids the POST-resubmit prompt and cannot mint a duplicate token on reload.
+- Create flows render a native `<dialog>` through `components::modal`. A create
+  handler that must show an error rewrites to its page with a flash error
+  struct; the page passes `auto_open: true` for the matching modal and renders
+  the message inside it. In `view!`, boolean data attributes still need a value
+  (`data-dialog-close="true"`); bare attributes fail to parse.
 - Browser form POST handlers must finish with `see_other` (HTTP 303) or an
   internal `rewrite`, never `topcoat::router::error::redirect`. `redirect` is a
   307: browsers replay the POST body against the target, which yields bogus
@@ -392,24 +429,42 @@ canonical `ToolCall`s with synthesized IDs. A 200 response containing an
   response.
 - Topcoat assets must be staged next to the binary:
   `topcoat asset bundle --package inference-server`.
-- The dashboard's top-model bars use the existing `usage_summary` call; there is
-  no charting dependency. `ui/mod.rs` holds `relative`, `thousands`, `compact`
-  and `money` formatting helpers.
-- UI management actions audit to `audit_log`; provider/model/token writes go
-  through `ControlPlane`, the same path as REST and MCP. This includes changing
-  an existing token's logging mode from the Tokens page.
+- The dashboard is scoped to the signed-in user, admins included, matching
+  `/requests`. Its top-model bars use `usage_summary` with a user filter; there
+  is no charting dependency. The Catalog card is admin-only and gateway-wide.
+  `ui/mod.rs` holds `relative`, `thousands`, `compact` and `money` formatting
+  helpers.
+- User scoping lives in the `Store` contract: `dashboard_stats(Some(user_id))`,
+  `recent_requests(Some(user_id), limit)` and
+  `usage_summary(..., Some(user_id))`. The management API status and usage
+  endpoints pass `None` for gateway-wide totals; keep that distinction when
+  adding callers. Both Postgres and Turso implement the filters.
+- UI management actions audit to `audit_log`; provider/model/token/user writes
+  go through `ControlPlane`, the same path as REST and MCP. This includes
+  changing an existing token's logging mode from the Tokens page.
 - The Tokens page renders a per-row logging selector for active tokens and a
   badge for revoked/expired ones. `POST /tokens/logging` calls
   `ControlPlane::update_api_token_logging` and audits `token.logging_updated`.
+- `/models` is the read-only catalog for every signed-in user and lists enabled
+  virtual models only. Providers, models and deployments are managed on the
+  admin-only `/routing` page. The admin page has provider, virtual-model and
+  deployment sections with their create modals; editing stays on dedicated
+  pages.
 - Models and deployments are edited on dedicated pages:
-  `/models/edit?model=...` and `/models/deployments/edit?id=...`. The model id
-  is a query parameter because ids may contain `/`. Both are explicit
-  `#[page]` paths and must stay registered in `ui::router_with_assets`. The
-  pages host delete as well; a model with deployments cannot be deleted. Model
-  and deployment tables have per-row enable/disable toggles. The edit forms
-  cover name, context/completion limits, capabilities, status and the model
-  routing policy; description, pricing, supported parameters and deployment
-  pricing remain REST/MCP-only so the UI never silently rewrites them.
+  `/routing/models/edit?model=...` and
+  `/routing/deployments/edit?id=...`. The model id is a query parameter because
+  ids may contain `/`. Both are explicit `#[page]` paths and must stay
+  registered in `ui::router_with_assets`. The pages host delete as well; a model
+  with deployments cannot be deleted. Model and deployment tables have per-row
+  enable/disable toggles. The edit forms cover name, context/completion limits,
+  capabilities, status and the model routing policy; description, pricing,
+  supported parameters and deployment pricing remain REST/MCP-only so the UI
+  never silently rewrites them.
+- `/users` is the admin user manager. It lists local accounts, changes roles and
+  enables/disables accounts through `ControlPlane::update_user`; the last active
+  administrator cannot be demoted or disabled, and self-changes are rejected in
+  the UI. Accounts are created by OIDC sign-in or bootstrap links, not from this
+  page.
 - `/requests` always filters by the signed-in user, admins included. Rows link
   to `GET /requests/{request_id}`, which is owner-only (404 otherwise) and shows
   metadata plus captured request/response bodies. Global request metadata stays

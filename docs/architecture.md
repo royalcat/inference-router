@@ -7,6 +7,15 @@
    with users, tokens, logging and usage accounting.
 3. No vendor-specific request types leaking into every project.
 
+## Development and deployment model
+
+The project is in development and deployed as a single instance that is updated
+in place. There is no rolling upgrade or mixed-version operation, so the codebase
+does not carry compatibility shims, legacy aliases or dual-write paths for older
+deployments. Compatibility is kept only for the wire contracts clients depend on
+(OpenAI/OpenRouter, Anthropic, native Ollama and the management API). See
+[ADR 0007](adr/0007-development-and-single-instance-deployment.md).
+
 ## Components
 
 ### `inference-api`

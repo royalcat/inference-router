@@ -16,6 +16,20 @@ The management surface is the web UI plus an admin-only JSON API at `/manage/v1`
 and a Model Context Protocol server at `/mcp`. Only the inference surface
 follows the OpenRouter API reference; management is not shaped after OpenRouter.
 
+## Project status
+
+The project is in active development and currently runs as a **single instance
+that is updated in place**. A new version replaces the previous one; there is no
+rolling upgrade, no mixed-version fleet and no migration window.
+
+Compatibility is kept only where a current client or contract needs it (the
+OpenAI/OpenRouter, Anthropic and native Ollama wire surfaces, and the management
+API). Database schemas, configuration keys, internal types and undocumented
+behavior may change without notice. When a change breaks something, fix it once
+and update the callers in the same change instead of carrying compatibility
+shims, legacy aliases or dual-read/write paths for deployments that no longer
+exist. See [ADR 0007](docs/adr/0007-development-and-single-instance-deployment.md).
+
 ## Architecture
 
 ```text
@@ -57,9 +71,11 @@ there is one listener and one auth boundary.
   `/api/tags` discovery.
 - Per-token logging modes: `off`, `metadata`, `bodies` (data URLs and long
   strings are redacted).
-- Per-token requests/tokens/cost columns in the UI.
-- Topcoat pages: dashboard, models, providers, tokens, requests, batch jobs,
-  settings, login and bootstrap.
+- Per-token requests/tokens/cost columns and a dashboard scoped to the signed-in
+  user.
+- Topcoat pages: workspace dashboard and read-only model catalog; admin routing
+  for providers, virtual models and deployments; users, tokens, requests, batch
+  jobs, settings, login and bootstrap. Create flows are modal dialogs.
 - Admin-only management API at `/manage/v1`: providers, models, deployments,
   API tokens, management tokens, users, requests, usage, audit and batches.
 - MCP server at `/mcp` exposing the same control plane to agent clients.
@@ -88,8 +104,9 @@ cargo run -p inference-server -- admin bootstrap --email you@example.com
 
 Open the printed URL, then:
 
-1. Add a provider under **Providers** (for example `http://127.0.0.1:8383/v1`).
-2. Add a virtual model and a deployment under **Models**.
+1. Open **Routing** under Configuration and add a provider (for example
+   `http://127.0.0.1:8383/v1`).
+2. Add a virtual model and a deployment on the same page.
 3. Create an API token under **API tokens**.
 
 The token is shown once. Use it as a bearer token:

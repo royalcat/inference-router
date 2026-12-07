@@ -197,16 +197,25 @@
     white-space: pre;
   }
 
-  /* Collapsible "new item" form: a card with a button-like summary row. */
-  .details-card > summary {
-    @apply flex cursor-pointer list-none items-center justify-between gap-4 px-6 py-4;
-    @apply focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none;
+  /* A native modal dialog: open with data-open="<id>". */
+  .dialog {
+    margin: auto;
+    width: calc(100vw - 2rem);
+    max-width: 42rem;
+    max-height: calc(100vh - 4rem);
+    padding: 0;
+    color: var(--card-foreground);
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 0.75rem;
+    box-shadow: 0 24px 64px -24px rgb(0 0 0 / 0.45);
   }
-  .details-card > summary::-webkit-details-marker {
-    display: none;
+  .dialog::backdrop {
+    background: rgb(0 0 0 / 0.55);
+    backdrop-filter: blur(2px);
   }
-  .details-card[open] > summary {
-    @apply border-b border-border;
+  body:has(dialog[open]) {
+    overflow: hidden;
   }
 
   /* Toast pill: `showToast()` in `src/ui/layout.rs` appends one of these. */

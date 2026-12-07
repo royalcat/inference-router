@@ -117,7 +117,7 @@ impl ControlPlane {
     }
 
     pub async fn status(&self) -> Result<StatusView, ManageError> {
-        let stats = self.store.dashboard_stats().await?;
+        let stats = self.store.dashboard_stats(None).await?;
         Ok(StatusView {
             version: env!("CARGO_PKG_VERSION").to_string(),
             database: self.config.database_kind().to_string(),
@@ -860,7 +860,7 @@ impl ControlPlane {
     ) -> Result<Vec<UsageSummaryRecord>, ManageError> {
         Ok(self
             .store
-            .usage_summary(since, group, limit.clamp(1, 100))
+            .usage_summary(since, group, limit.clamp(1, 100), None)
             .await?)
     }
 
