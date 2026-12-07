@@ -4,6 +4,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use inference_api::service::Limits;
+use inference_router::client::media::MediaFetchOptions;
 use rand::Rng;
 
 #[derive(Debug, thiserror::Error)]
@@ -47,6 +48,12 @@ pub struct Config {
     pub stream_idle_timeout_secs: Option<u64>,
     /// `INFERENCE_MAX_BODY_BYTES`; `None` keeps the library default.
     pub max_body_bytes: Option<usize>,
+    /// `INFERENCE_FILES_MAX_BODY_BYTES`; `None` inherits the effective
+    /// `max_body_bytes`, `Some(0)` disables the `/v1/files` HTTP cap.
+    pub files_max_body_bytes: Option<usize>,
+    /// `INFERENCE_MEDIA_FETCH_ALLOW_PRIVATE`; allows provider media inlining to
+    /// fetch loopback and private addresses.
+    pub media_fetch_allow_private: bool,
 }
 
 impl Config {
@@ -113,14 +120,9 @@ impl Config {
         let mcp_allowed_origins = list_env("INFERENCE_MCP_ALLOWED_ORIGINS");
         let request_timeout_secs = number_env("INFERENCE_REQUEST_TIMEOUT_SECS")?;
         let stream_idle_timeout_secs = number_env("INFERENCE_STREAM_IDLE_TIMEOUT_SECS")?;
-        let max_body_bytes = number_env("INFERENCE_MAX_BODY_BYTES")?
-            .map(|value| {
-                usize::try_from(value).map_err(|_| ConfigError::Invalid {
-                    name: "INFERENCE_MAX_BODY_BYTES",
-                    message: "value does not fit in usize".to_string(),
-                })
-            })
-            .transpose()?;
+        let max_body_bytes = usize_env("INFERENCE_MAX_BODY_BYTES")?;
+        let files_max_body_bytes = usize_env("INFERENCE_FILES_MAX_BODY_BYTES")?;
+        let media_fetch_allow_private = bool_env("INFERENCE_MEDIA_FETCH_ALLOW_PRIVATE", false);
         Ok(Self {
             database_url,
             db_backend,
@@ -136,23 +138,36 @@ impl Config {
             request_timeout_secs,
             stream_idle_timeout_secs,
             max_body_bytes,
+            files_max_body_bytes,
+            media_fetch_allow_private,
         })
     }
 
     /// Execution limits for the inference service.
     ///
     /// Unset variables keep the library defaults (600 s request, 300 s stream
-    /// idle, 32 MiB body); `0` disables a timeout.
+    /// idle, 32 MiB body); `0` disables a timeout or the `/v1/files` HTTP cap.
     pub fn limits(&self) -> Limits {
         let defaults = Limits::default();
+        let (max_body_bytes, files_max_body_bytes) =
+            resolve_body_limits(self.max_body_bytes, self.files_max_body_bytes);
         Limits {
-            max_body_bytes: self.max_body_bytes.unwrap_or(defaults.max_body_bytes),
+            max_body_bytes,
+            files_max_body_bytes,
             max_batch_items: defaults.max_batch_items,
             request_timeout: timeout(self.request_timeout_secs, defaults.request_timeout),
             stream_idle_timeout: timeout(
                 self.stream_idle_timeout_secs,
                 defaults.stream_idle_timeout,
             ),
+        }
+    }
+
+    /// Media fetch policy for provider-side inlining.
+    pub fn media_fetch_options(&self) -> MediaFetchOptions {
+        MediaFetchOptions {
+            allow_private: self.media_fetch_allow_private,
+            ..MediaFetchOptions::default()
         }
     }
 
@@ -226,6 +241,24 @@ fn number_env(name: &'static str) -> Result<Option<u64>, ConfigError> {
         .transpose()
 }
 
+fn usize_env(name: &'static str) -> Result<Option<usize>, ConfigError> {
+    number_env(name)?
+        .map(|value| {
+            usize::try_from(value).map_err(|_| ConfigError::Invalid {
+                name,
+                message: "value does not fit in usize".to_string(),
+            })
+        })
+        .transpose()
+}
+
+/// The global body cap and the `/v1/files` cap. An unset files cap inherits
+/// the global one so raising `INFERENCE_MAX_BODY_BYTES` keeps its old meaning.
+fn resolve_body_limits(max: Option<usize>, files: Option<usize>) -> (usize, usize) {
+    let max = max.unwrap_or(Limits::default().max_body_bytes);
+    (max, files.unwrap_or(max))
+}
+
 /// `None` keeps the default, `Some(0)` disables the limit.
 fn timeout(value: Option<u64>, default: Option<Duration>) -> Option<Duration> {
     match value {
@@ -263,5 +296,20 @@ mod tests {
             timeout(Some(1800), Some(Duration::from_secs(600))),
             Some(Duration::from_secs(1800))
         );
+    }
+
+    #[test]
+    fn unset_files_limit_inherits_the_body_limit() {
+        assert_eq!(
+            resolve_body_limits(Some(64 * 1024 * 1024), None),
+            (64 * 1024 * 1024, 64 * 1024 * 1024)
+        );
+        let default = Limits::default().max_body_bytes;
+        assert_eq!(resolve_body_limits(None, None), (default, default));
+    }
+
+    #[test]
+    fn files_limit_can_be_raised_independently() {
+        assert_eq!(resolve_body_limits(Some(1024), Some(4096)), (1024, 4096));
     }
 }

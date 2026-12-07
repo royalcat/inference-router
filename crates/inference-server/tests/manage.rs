@@ -65,6 +65,8 @@ fn config(database_url: &str) -> Arc<Config> {
         request_timeout_secs: None,
         stream_idle_timeout_secs: None,
         max_body_bytes: None,
+        files_max_body_bytes: None,
+        media_fetch_allow_private: false,
     })
 }
 
@@ -206,7 +208,23 @@ async fn management_token_auth_and_crud() {
     let body = body_json(response).await;
     let provider_id = body["data"]["id"].as_str().unwrap().to_string();
     assert_eq!(body["data"]["name"], "fake");
+    assert_eq!(body["data"]["inline_media"], false);
     assert!(body["data"].get("api_key_ciphertext").is_none());
+
+    let response = f
+        .app
+        .clone()
+        .oneshot(auth_request(
+            "PATCH",
+            &format!("/manage/v1/providers/{provider_id}"),
+            &f.admin_token,
+            Some(json!({"inline_media": true})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(body["data"]["inline_media"], true);
 
     let response = f
         .app

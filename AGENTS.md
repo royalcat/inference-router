@@ -43,6 +43,8 @@ Current implementation status:
 - Async batches: `/v1/files`, `/v1/batches`, status, cancel, output JSONL.
 - Providers: OpenAI-compatible, SystemOne, native Ollama. Anthropic hosting is
   complete, but the router-side Anthropic provider client is not wired.
+- Provider media inlining: opt-in per provider, covering chat media, file parts,
+  provider file ids, multimodal embeddings and SystemOne decisions.
 - Storage: Postgres and the in-process Turso engine, both behind `Store`.
 - UI: dashboard, models (with create, edit, toggle and delete),
   providers, tokens, requests, batches, settings, login, bootstrap.
@@ -71,13 +73,15 @@ crates/inference-api/
   src/dialect/ollama.rs  native Ollama DTOs, NDJSON encoders
 crates/inference-api-axum/
   src/router.rs          axum routes, SSE/NDJSON, multipart, auth/observer hooks
-  tests/                 OpenAI, Anthropic, Ollama integration tests
+  tests/                 OpenAI, Anthropic, Ollama, /v1/files body-limit tests
 crates/inference-router/
   src/catalog.rs         providers, virtual models, deployments, policies
   src/client/openai.rs   OpenAI-compatible upstream + SSE
   src/client/ollama.rs   native Ollama upstream + NDJSON
+  src/client/media.rs    provider media inlining and file-id resolution
   src/engine.rs          RouterEngine, ProviderRegistry, public model rewrite
   src/policy.rs          capability filter/fallback helpers
+  tests/media.rs         media inlining and fetch-policy tests
 crates/inference-server/
   src/store/mod.rs       Store contract + records (single source of truth)
   src/store/postgres.rs  Postgres implementation (sqlx)
@@ -194,6 +198,10 @@ docs/                    architecture, compatibility, ADRs
   starting the server, or stop the server first. Two processes cannot open the
   same file.
 - UI/stat SQL must use `SUM(CASE ...)` rather than Postgres `FILTER`.
+- `migrate()` re-runs 0001 and 0002 on every start, then version-checks later
+  files through `schema_migrations`. A new Turso migration must be replay-safe:
+  guard it with `migration_applied(...)` (see 0003) instead of running a bare
+  `ALTER TABLE` every time.
 
 ### Configuration
 
@@ -218,11 +226,27 @@ INFERENCE_MCP_ALLOWED_ORIGINS=https://...    # optional browser origins
 INFERENCE_REQUEST_TIMEOUT_SECS=600           # 0 disables
 INFERENCE_STREAM_IDLE_TIMEOUT_SECS=300       # 0 disables
 INFERENCE_MAX_BODY_BYTES=33554432
+INFERENCE_FILES_MAX_BODY_BYTES=...           # optional /v1/files cap, 0 disables
+INFERENCE_MEDIA_FETCH_ALLOW_PRIVATE=false    # provider media inlining
 RUST_LOG=info,sqlx=warn
 ```
 
 `INFERENCE_MASTER_KEY` is required for stable provider credentials; if unset the
 server warns and uses an ephemeral key. Generate with `openssl rand -base64 32`.
+
+## HTTP body limits
+
+- `Limits.max_body_bytes` is the global adapter cap. `Limits.files_max_body_bytes`
+  is applied only to `POST /v1/files` with a route-level `DefaultBodyLimit`; the
+  route override wins over the router-wide layer.
+- `INFERENCE_FILES_MAX_BODY_BYTES` inherits the effective
+  `INFERENCE_MAX_BODY_BYTES` when unset. `0` disables only the files route cap.
+- `create_file` preserves `MultipartError::status()`, so an oversized multipart
+  body returns 413 instead of collapsing to 400. `Batches::create_file` also
+  returns 413 for the 64 MiB store cap.
+- The store cap is `batch::MAX_FILE_BYTES` (64 MiB) and is intentionally not
+  configurable. Startup warns when the HTTP cap is wider than it.
+- Test: `crates/inference-api-axum/tests/files_limit.rs`.
 
 ## Ollama
 
@@ -250,6 +274,52 @@ The client implements `/api/chat` (streaming NDJSON), `/api/embed` and
 canonical `ToolCall`s with synthesized IDs. A 200 response containing an
 `{"error": ...}` NDJSON line is not currently surfaced as an error.
 
+## Provider media inlining
+
+- `providers.inline_media` (default false) makes the gateway fetch remote media
+  before calling that provider. It applies to chat `image_url`, `video_url` and
+  `file_data` URLs, provider-side `file_id` references, multimodal embedding
+  input and SystemOne decision images/videos. Image/video values become data
+  URLs; file values become bare base64.
+- Conversion happens in the provider client, after the request body was captured
+  for logging. Request logs keep the original URLs.
+- Provider file ids are resolved against that provider's `/files/{id}/content`;
+  there is no provider file upload proxy. Native Ollama has no files API, so
+  provider-side `file_id` values stay untouched there (URL-valued ids are still
+  fetched as remote files).
+- Fetch policy: http/https only, no credentials in the URL, 30 s timeout, 20 MiB
+  per asset, 5 manually validated redirects, and 2xx responses only. MIME comes
+  from `Content-Type`, magic bytes or the URL extension.
+- Loopback, private, link-local and similar addresses are blocked by default.
+  `INFERENCE_MEDIA_FETCH_ALLOW_PRIVATE=true` opts internal object storage back
+  in. The media fetch client never receives provider headers or API keys.
+- Conversion failures fail the request: 400 for bad, blocked, oversized or
+  wrong-MIME input; retryable upstream errors for network and 5xx failures.
+- The setting is exposed in the provider UI, `/manage/v1/providers` and MCP.
+  `INFERENCE_FILES_MAX_BODY_BYTES` only changes the `/v1/files` HTTP cap; the
+  batch store still enforces its 64 MiB file limit, and startup warns when the
+  configured HTTP cap is wider than that.
+- Implementation: `client/media.rs` owns `MediaInliner`, `MediaFetchOptions`
+  and the `ProviderFiles` resolver. `OpenAiCompatibleClient` implements the
+  provider files API and calls the chat, embeddings and decision inliners;
+  `OllamaClient` calls the chat inliner with no file resolver. A client builds
+  the inliner only when `ProviderConfig.inline_media` is true.
+- `MediaFetchOptions` is host-level, not per provider. It is threaded through
+  `build_api_with_options` -> `ReloadableEngine` -> `ProviderRegistry::with_media`;
+  `RouterEngine::new` and `ProviderRegistry::from_catalog` keep the secure
+  defaults for library hosts. `INFERENCE_MEDIA_FETCH_ALLOW_PRIVATE` is read once
+  at startup.
+- `file_data` values that are `data:` URLs are normalized to bare base64. File
+  parts whose `file_id` is an http(s) URL are treated as remote files: this is
+  how Anthropic URL document sources arrive after decoding. Other `file_id`
+  values are looked up through the provider files API and must already exist on
+  that provider; there is no upload proxy.
+- Media and file-id caches are per request only. A routing fallback attempt may
+  fetch the same asset again. Request logs keep the original URL, never the
+  fetched bytes.
+- Tests: `crates/inference-router/tests/media.rs` covers conversion, dedupe,
+  disabled passthrough, private-address blocking, size limits and MIME checks.
+
 ## Batch
 
 - Wire contract is OpenAI file batches. JSONL item:
@@ -257,7 +327,8 @@ canonical `ToolCall`s with synthesized IDs. A 200 response containing an
 - Supported `url`: `/v1/chat/completions`, `/v1/messages`, `/v1/embeddings`,
   `/v1/systemone` (and `/api/v1/*` aliases).
 - Files and output are DB BLOBs. Both backends use the 64 MB cap; no object
-  store yet.
+  store yet. `INFERENCE_FILES_MAX_BODY_BYTES` controls only the HTTP upload cap
+  and does not raise the store cap.
 - Worker claims 8 items, runs them through `InferenceService`, retries retryable
   errors twice with backoff, then fails the item.
 - Output JSONL is materialized on completion; errors are inline.
@@ -432,8 +503,15 @@ non-root. Turso data is `/data/router.db` in the `server-turso` profile.
 - Provider credentials: ChaCha20-Poly1305 envelope with a master key.
 - Log modes: `off`, `metadata`, `bodies`; data URLs and long strings are
   redacted before storage.
-- Request body limits: 32 MiB default, 96 MiB for SystemOne; management API
-  2 MiB; MCP 4 MiB (rmcp default).
+- Request body limits: `INFERENCE_MAX_BODY_BYTES` (32 MiB default) globally,
+  `INFERENCE_FILES_MAX_BODY_BYTES` for `/v1/files`; management API 2 MiB; MCP
+  4 MiB (rmcp default). Do not reintroduce the old SystemOne 96 MiB claim; the
+  SystemOne route uses the global cap today.
+- Provider media inlining fetches caller-supplied URLs. The fetch client has no
+  provider credentials, blocks loopback/private/link-local addresses unless
+  `INFERENCE_MEDIA_FETCH_ALLOW_PRIVATE=true`, and validates every redirect hop.
+  Provider credentials are used only for `/files/{id}/content` on that
+  provider's own base URL.
 - Do not log raw tokens, provider keys, OIDC secrets or full media bodies.
 
 ## Known gaps / next work
@@ -443,6 +521,10 @@ non-root. Turso data is `/data/router.db` in the `server-turso` profile.
 - OIDC full-flow integration test against a real IdP.
 - OpenAI Responses API.
 - Native Ollama tool-call ID fidelity and mid-stream error surfacing.
+- Media fetch DNS rebinding: the pre-fetch resolution check is not pinned to the
+  connection; a filtering DNS resolver would make the SSRF guard airtight.
+- Persistent media cache for provider inlining (currently per request only) and a
+  provider file upload proxy for `file_id` references.
 - Turso cloud sync and object storage for large batches.
 - Adoption of `inference-api` in `rocket-inference` (replace duplicated server
   route plumbing and verify OpenAI/Ollama/SystemOne parity).

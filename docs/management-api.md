@@ -76,7 +76,7 @@ curl "$BASE/manage/v1/providers" -H "Authorization: Bearer $TOKEN"
 curl "$BASE/manage/v1/providers" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"name":"rocket","kind":"openai","base_url":"http://127.0.0.1:8383/v1"}'
+  -d '{"name":"rocket","kind":"openai","base_url":"http://127.0.0.1:8383/v1","inline_media":true}'
 
 curl "$BASE/manage/v1/models" \
   -H "Authorization: Bearer $TOKEN" \
@@ -92,7 +92,8 @@ curl "$BASE/manage/v1/deployments" \
 Provider and model deletion returns `409` while deployments still reference the
 resource. The last active administrator cannot be demoted or disabled. Provider
 API keys are encrypted at rest and are never returned; list responses expose
-only `has_api_key`.
+only `has_api_key`. Providers expose `inline_media`: when true, the gateway
+fetches remote media and provider file ids and sends base64 upstream.
 
 ## MCP
 

@@ -1,5 +1,6 @@
 //! Upstream provider clients.
 
+pub mod media;
 pub mod ollama;
 pub mod openai;
 

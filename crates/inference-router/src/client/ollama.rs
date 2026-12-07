@@ -25,6 +25,7 @@ use serde_json::{Map, Value, json};
 
 use crate::catalog::{ProviderConfig, ProviderKind};
 use crate::client::ProviderClient;
+use crate::client::media::{MediaFetchOptions, MediaInliner};
 
 /// Upstream client for one native Ollama endpoint.
 pub struct OllamaClient {
@@ -32,10 +33,18 @@ pub struct OllamaClient {
     api_key: String,
     headers: HeaderMap,
     http: reqwest::Client,
+    media: Option<MediaInliner>,
 }
 
 impl OllamaClient {
     pub fn new(config: &ProviderConfig) -> Result<Self, ApiError> {
+        Self::with_media(config, MediaFetchOptions::default())
+    }
+
+    pub fn with_media(
+        config: &ProviderConfig,
+        media_options: MediaFetchOptions,
+    ) -> Result<Self, ApiError> {
         let mut headers = HeaderMap::new();
         for (name, value) in &config.headers {
             let name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
@@ -53,11 +62,17 @@ impl OllamaClient {
             .map_err(|error| {
                 ApiError::internal(format!("could not build upstream client: {error}"))
             })?;
+        let media = if config.inline_media {
+            Some(MediaInliner::new(media_options)?)
+        } else {
+            None
+        };
         Ok(Self {
             base_url: config.base_url.trim_end_matches('/').to_string(),
             api_key: config.api_key.clone(),
             headers,
             http,
+            media,
         })
     }
 
@@ -154,6 +169,9 @@ impl ProviderClient for OllamaClient {
         _context: CallContext,
     ) -> Result<ChatStream, ApiError> {
         let mut request = request;
+        if let Some(media) = &self.media {
+            media.inline_chat(&mut request, None).await?;
+        }
         let keep_alive = request.extra.remove("keep_alive");
         let body = ChatBody {
             model: upstream_model,

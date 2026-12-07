@@ -24,6 +24,7 @@ and MCP surface; it does not follow OpenRouter.
 | OpenAI audio/images | — | Not implemented | Out of scope |
 | Native Ollama server | `/api/version`, `/api/tags`, `/api/show`, `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings` | Done | NDJSON streaming; same API-token auth |
 | Ollama upstream provider | `ProviderKind::Ollama` | Done | `/api/chat`, `/api/embed`, `/api/tags`; images base64 only |
+| Provider media inlining | `providers.inline_media` | Done | Opt-in URL-to-base64 conversion for chat, embeddings and decisions; `file_id` via the provider files API |
 | Ollama management | `pull`, `create`, `delete`, `push`, `blobs` | Not implemented | 501 by design |
 | Management API | `/manage/v1/*` | Done | Admin-only; OIDC access token or `sk-mg-` token |
 | Management MCP | `/mcp` | Done | Stateless Streamable HTTP; same admin credentials |

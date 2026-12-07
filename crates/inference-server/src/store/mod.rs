@@ -147,6 +147,7 @@ pub struct ProviderRecord {
     pub headers: Value,
     pub timeout_ms: Option<i32>,
     pub enabled: bool,
+    pub inline_media: bool,
     pub created_at: OffsetDateTime,
 }
 

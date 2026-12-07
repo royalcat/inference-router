@@ -28,6 +28,8 @@ pub struct ProviderForm {
     api_key: Option<String>,
     #[serde(default)]
     timeout_ms: Option<i64>,
+    #[serde(default)]
+    inline_media: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -36,15 +38,23 @@ pub struct ToggleForm {
     enabled: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct InlineMediaForm {
+    id: Uuid,
+    inline_media: String,
+}
+
 struct ProviderRow {
     id: Uuid,
     name: String,
     kind: String,
     base_url: String,
     enabled: bool,
+    inline_media: bool,
     has_key: bool,
     created_at: time::OffsetDateTime,
     next_state: &'static str,
+    next_inline_media: &'static str,
 }
 
 fn provider_tone(kind: &str) -> BadgeTone {
@@ -80,9 +90,15 @@ async fn page(cx: &Cx) -> Result<impl View> {
             kind: provider.kind,
             base_url: provider.base_url,
             enabled: provider.enabled,
+            inline_media: provider.inline_media,
             has_key: provider.api_key_ciphertext.is_some(),
             created_at: provider.created_at,
             next_state: if provider.enabled { "false" } else { "true" },
+            next_inline_media: if provider.inline_media {
+                "false"
+            } else {
+                "true"
+            },
         });
     }
     let enabled = providers.iter().filter(|provider| provider.enabled).count();
@@ -153,6 +169,15 @@ async fn page(cx: &Cx) -> Result<impl View> {
                         <input class="input" id="timeout_ms" name="timeout_ms" type="number" min="1">
                     </div>
                     <div class="sm:col-span-2">
+                        <label class="flex items-center gap-2 text-sm">
+                            <input class="checkbox" type="checkbox" name="inline_media" value="true">
+                            <span>"Always inline remote media as base64"</span>
+                        </label>
+                        <p class="mt-1 text-xs text-muted-foreground">
+                            "Fetch image, video and file URLs and provider file ids before calling this upstream."
+                        </p>
+                    </div>
+                    <div class="sm:col-span-2">
                         button(variant: ButtonVariant::Primary, attrs: attributes! { type="submit" }, "Add provider")
                     </div>
                 </form>
@@ -178,6 +203,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                 table_head("Provider")
                                 table_head("API root")
                                 table_head("Key")
+                                table_head("Media")
                                 table_head("Created")
                                 table_head("Status")
                                 table_head(attrs: attributes! { class="text-right" }, "")
@@ -206,6 +232,25 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                         } else {
                                             badge(tone: BadgeTone::Neutral, "none")
                                         }
+                                    )
+                                    table_cell(
+                                        <div class="flex items-center gap-2">
+                                            if provider.inline_media {
+                                                badge(tone: BadgeTone::Info, "base64")
+                                            } else {
+                                                badge(tone: BadgeTone::Neutral, "pass-through")
+                                            }
+                                            <form method="post" action="/providers/inline-media">
+                                                <input type="hidden" name="id" value=(provider.id.to_string())>
+                                                <input type="hidden" name="inline_media" value=(provider.next_inline_media)>
+                                                button(
+                                                    variant: ButtonVariant::Ghost,
+                                                    size: ButtonSize::Sm,
+                                                    attrs: attributes! { type="submit" },
+                                                    if provider.inline_media { "Disable" } else { "Enable" }
+                                                )
+                                            </form>
+                                        </div>
                                     )
                                     table_cell(attrs: attributes! { class="text-muted-foreground" }, (relative(provider.created_at)))
                                     table_cell(
@@ -271,6 +316,25 @@ pub async fn create(cx: &Cx, Form(form): Form<ProviderForm>) -> Result<()> {
                     .filter(|value| *value > 0)
                     .map(|value| value as i32),
                 enabled: Some(true),
+                inline_media: Some(form.inline_media.is_some()),
+            },
+        )
+        .await
+        .map_err(manage_error)?;
+    Err(see_other("/providers").into())
+}
+
+#[route(POST "/providers/inline-media")]
+pub async fn toggle_inline_media(cx: &Cx, Form(form): Form<InlineMediaForm>) -> Result<()> {
+    let app = context::<WebApp>(cx);
+    let user = require_admin(cx, &app.store).await?;
+    app.control
+        .update_provider(
+            Actor::ui(Some(user.user_id)),
+            form.id,
+            UpdateProvider {
+                inline_media: Some(form.inline_media == "true"),
+                ..UpdateProvider::default()
             },
         )
         .await

@@ -11,6 +11,7 @@ use inference_api::types::{
     EmbeddingResponse, ModelCard,
 };
 use inference_api_axum::router::{ApiState, Authenticator, router};
+use inference_router::client::media::MediaFetchOptions;
 use inference_router::engine::RouterEngine;
 use tower_http::trace::TraceLayer;
 
@@ -46,23 +47,33 @@ impl Authenticator for DbAuthenticator {
 pub struct ReloadableEngine {
     store: Arc<dyn Store>,
     master_key: MasterKey,
+    media: MediaFetchOptions,
     current: RwLock<Arc<RouterEngine>>,
 }
 
 impl ReloadableEngine {
     pub async fn load(store: Arc<dyn Store>, master_key: MasterKey) -> Result<Arc<Self>, ApiError> {
+        Self::load_with_media(store, master_key, MediaFetchOptions::default()).await
+    }
+
+    pub async fn load_with_media(
+        store: Arc<dyn Store>,
+        master_key: MasterKey,
+        media: MediaFetchOptions,
+    ) -> Result<Arc<Self>, ApiError> {
         let catalog = load_catalog(&store, &master_key).await?;
-        let engine = RouterEngine::new(catalog)?;
+        let engine = RouterEngine::with_media_options(catalog, media.clone())?;
         Ok(Arc::new(Self {
             store,
             master_key,
+            media,
             current: RwLock::new(Arc::new(engine)),
         }))
     }
 
     pub async fn reload(&self) -> Result<(), ApiError> {
         let catalog = load_catalog(&self.store, &self.master_key).await?;
-        let engine = RouterEngine::new(catalog)?;
+        let engine = RouterEngine::with_media_options(catalog, self.media.clone())?;
         *self
             .current
             .write()
@@ -132,7 +143,18 @@ pub async fn build_api_with_limits(
     master_key: &MasterKey,
     limits: Limits,
 ) -> Result<(Router, Arc<ReloadableEngine>, InferenceService), ApiError> {
-    let engine = ReloadableEngine::load(store.clone(), master_key.clone()).await?;
+    build_api_with_options(store, master_key, limits, MediaFetchOptions::default()).await
+}
+
+/// Build the inference API router with explicit execution and media limits.
+pub async fn build_api_with_options(
+    store: Arc<dyn Store>,
+    master_key: &MasterKey,
+    limits: Limits,
+    media: MediaFetchOptions,
+) -> Result<(Router, Arc<ReloadableEngine>, InferenceService), ApiError> {
+    let engine =
+        ReloadableEngine::load_with_media(store.clone(), master_key.clone(), media).await?;
     let service = InferenceService::new(engine.clone() as Arc<dyn Engine>)
         .with_limits(limits)
         .with_observer(Arc::new(DbObserver::new(store.clone())));

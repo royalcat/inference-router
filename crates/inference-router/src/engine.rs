@@ -14,6 +14,7 @@ use inference_api::types::{
 
 use crate::catalog::{Catalog, ProviderKind};
 use crate::client::ProviderClient;
+use crate::client::media::MediaFetchOptions;
 use crate::client::ollama::OllamaClient;
 use crate::client::openai::OpenAiCompatibleClient;
 use crate::policy::{RoutePlan, should_fallback};
@@ -25,13 +26,19 @@ pub struct ProviderRegistry {
 
 impl ProviderRegistry {
     pub fn from_catalog(catalog: &Catalog) -> Result<Self, ApiError> {
+        Self::with_media(catalog, &MediaFetchOptions::default())
+    }
+
+    pub fn with_media(catalog: &Catalog, media: &MediaFetchOptions) -> Result<Self, ApiError> {
         let mut clients: HashMap<String, Arc<dyn ProviderClient>> = HashMap::new();
         for provider in catalog.providers.values() {
             let client: Arc<dyn ProviderClient> = match provider.kind {
                 ProviderKind::OpenAi | ProviderKind::SystemOne => {
-                    Arc::new(OpenAiCompatibleClient::new(provider)?)
+                    Arc::new(OpenAiCompatibleClient::with_media(provider, media.clone())?)
                 }
-                ProviderKind::Ollama => Arc::new(OllamaClient::new(provider)?),
+                ProviderKind::Ollama => {
+                    Arc::new(OllamaClient::with_media(provider, media.clone())?)
+                }
                 ProviderKind::Anthropic => {
                     return Err(ApiError::unsupported(format!(
                         "anthropic provider {} is not wired yet",
@@ -65,8 +72,15 @@ pub struct RouterEngine {
 
 impl RouterEngine {
     pub fn new(catalog: Catalog) -> Result<Self, ApiError> {
+        Self::with_media_options(catalog, MediaFetchOptions::default())
+    }
+
+    pub fn with_media_options(
+        catalog: Catalog,
+        media: MediaFetchOptions,
+    ) -> Result<Self, ApiError> {
         catalog.validate().map_err(ApiError::invalid_request)?;
-        let providers = ProviderRegistry::from_catalog(&catalog)?;
+        let providers = ProviderRegistry::with_media(&catalog, &media)?;
         Ok(Self {
             catalog: Arc::new(catalog),
             providers,

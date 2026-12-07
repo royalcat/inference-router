@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use inference_server::app::build_api_with_limits;
+use inference_server::app::build_api_with_options;
 use inference_server::config::Config;
 use inference_server::crypto::MasterKey;
 use inference_server::db::Db;
@@ -58,8 +58,23 @@ async fn main() -> anyhow::Result<()> {
     db.migrate().await?;
     let master_key = MasterKey::new(config.master_key);
     let store = db.store();
-    let (api, engine, inference) =
-        build_api_with_limits(store.clone(), &master_key, config.limits()).await?;
+    let limits = config.limits();
+    if limits.files_max_body_bytes == 0
+        || limits.files_max_body_bytes > inference_server::batch::MAX_FILE_BYTES
+    {
+        tracing::warn!(
+            files_max_body_bytes = limits.files_max_body_bytes,
+            store_max_bytes = inference_server::batch::MAX_FILE_BYTES,
+            "INFERENCE_FILES_MAX_BODY_BYTES is wider than the batch storage cap; larger uploads are read before being rejected"
+        );
+    }
+    let (api, engine, inference) = build_api_with_options(
+        store.clone(),
+        &master_key,
+        limits,
+        config.media_fetch_options(),
+    )
+    .await?;
     inference_server::batch::spawn_worker(store.clone(), inference);
     let oidc = config
         .oidc

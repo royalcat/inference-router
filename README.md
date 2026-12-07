@@ -46,6 +46,8 @@ there is one listener and one auth boundary.
 - SystemOne `POST /v1/systemone`.
 - OpenRouter-style `/api/v1/*` aliases and rich model cards.
 - Image and video content parts; capabilities gate vision/video deployments.
+- Optional per-provider media inlining: remote image/video/file URLs and
+  provider file ids are fetched and sent upstream as base64.
 - Async batch jobs: `POST /v1/files`, `POST /v1/batches`, status, cancel and
   output download.
 - Postgres or in-process Turso control plane: users, OIDC sessions, API tokens,
@@ -215,6 +217,11 @@ See `.env.example`. Important variables:
 - `INFERENCE_STREAM_IDLE_TIMEOUT_SECS` — stream idle timeout (default 300,
   `0` disables).
 - `INFERENCE_MAX_BODY_BYTES` — request body cap (default 32 MiB).
+- `INFERENCE_FILES_MAX_BODY_BYTES` — `POST /v1/files` body cap. Unset inherits
+  `INFERENCE_MAX_BODY_BYTES`; `0` disables the HTTP cap, while batch storage
+  still enforces its 64 MiB file limit.
+- `INFERENCE_MEDIA_FETCH_ALLOW_PRIVATE` — allow provider media inlining to fetch
+  loopback and private addresses (default `false`).
 
 Topcoat assets must be staged next to the binary:
 

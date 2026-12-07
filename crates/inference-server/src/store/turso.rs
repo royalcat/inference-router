@@ -44,6 +44,16 @@ fn now() -> i64 {
     OffsetDateTime::now_utc().unix_timestamp()
 }
 
+async fn migration_applied(conn: &Connection, version: i64) -> StoreResult<bool> {
+    let mut rows = conn
+        .query(
+            "select 1 from schema_migrations where version = ?1",
+            params![version],
+        )
+        .await?;
+    Ok(rows.next().await?.is_some())
+}
+
 fn ts(value: i64) -> StoreResult<OffsetDateTime> {
     OffsetDateTime::from_unix_timestamp(value)
         .map_err(|error| StoreError::Invalid(format!("timestamp: {error}")))
@@ -158,6 +168,17 @@ impl Store for TursoStore {
             params![now()],
         )
         .await?;
+        if !migration_applied(&conn, 3).await? {
+            conn.execute_batch(include_str!(
+                "../../migrations/turso/0003_provider_inline_media.sql"
+            ))
+            .await?;
+            conn.execute(
+                "insert or ignore into schema_migrations (version, applied_at) values (3, ?1)",
+                params![now()],
+            )
+            .await?;
+        }
         Ok(())
     }
 
@@ -734,7 +755,7 @@ impl Store for TursoStore {
         let conn = self.conn()?;
         let mut rows = conn
             .query(
-                "select id,name,kind,base_url,api_key_ciphertext,headers,timeout_ms,enabled,created_at from providers order by name",
+                "select id,name,kind,base_url,api_key_ciphertext,headers,timeout_ms,enabled,inline_media,created_at from providers order by name",
                 (),
             )
             .await?;
@@ -750,7 +771,8 @@ impl Store for TursoStore {
                 headers: json(&row, 5)?,
                 timeout_ms: opt_integer(&row, 6)?.map(|value| value as i32),
                 enabled: boolean(&row, 7)?,
-                created_at: ts(integer(&row, 8)?)?,
+                inline_media: boolean(&row, 8)?,
+                created_at: ts(integer(&row, 9)?)?,
             });
         }
         Ok(records)
@@ -760,7 +782,7 @@ impl Store for TursoStore {
         let conn = self.conn()?;
         let mut rows = conn
             .query(
-                "select id,name,kind,base_url,api_key_ciphertext,headers,timeout_ms,enabled,created_at from providers where id=?1",
+                "select id,name,kind,base_url,api_key_ciphertext,headers,timeout_ms,enabled,inline_media,created_at from providers where id=?1",
                 params![id.to_string()],
             )
             .await?;
@@ -773,7 +795,7 @@ impl Store for TursoStore {
     async fn insert_provider(&self, record: &ProviderRecord) -> StoreResult<()> {
         let conn = self.conn()?;
         conn.execute(
-            "insert into providers (id,name,kind,base_url,api_key_ciphertext,headers,timeout_ms,enabled,created_at,updated_at) values (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)",
+            "insert into providers (id,name,kind,base_url,api_key_ciphertext,headers,timeout_ms,enabled,inline_media,created_at,updated_at) values (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)",
             params![
                 record.id.to_string(),
                 record.name.clone(),
@@ -783,6 +805,7 @@ impl Store for TursoStore {
                 json_text(&record.headers)?,
                 record.timeout_ms,
                 record.enabled,
+                record.inline_media,
                 record.created_at.unix_timestamp()
             ],
         )
@@ -794,7 +817,7 @@ impl Store for TursoStore {
         let conn = self.conn()?;
         let affected = conn
             .execute(
-                "update providers set name=?2,kind=?3,base_url=?4,api_key_ciphertext=?5,headers=?6,timeout_ms=?7,enabled=?8,updated_at=?9 where id=?1",
+                "update providers set name=?2,kind=?3,base_url=?4,api_key_ciphertext=?5,headers=?6,timeout_ms=?7,enabled=?8,inline_media=?9,updated_at=?10 where id=?1",
                 params![
                     record.id.to_string(),
                     record.name.clone(),
@@ -804,6 +827,7 @@ impl Store for TursoStore {
                     json_text(&record.headers)?,
                     record.timeout_ms,
                     record.enabled,
+                    record.inline_media,
                     now()
                 ],
             )
@@ -1861,7 +1885,8 @@ fn provider_record(row: &Row) -> StoreResult<ProviderRecord> {
         headers: json(row, 5)?,
         timeout_ms: opt_integer(row, 6)?.map(|value| value as i32),
         enabled: boolean(row, 7)?,
-        created_at: ts(integer(row, 8)?)?,
+        inline_media: boolean(row, 8)?,
+        created_at: ts(integer(row, 9)?)?,
     })
 }
 

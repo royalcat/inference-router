@@ -29,6 +29,9 @@ pub struct ProviderConfig {
     pub headers: HashMap<String, String>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// Fetch remote media and send it upstream as base64.
+    #[serde(default)]
+    pub inline_media: bool,
 }
 
 impl ProviderConfig {
@@ -42,7 +45,13 @@ impl ProviderConfig {
             api_key: String::new(),
             headers: HashMap::new(),
             timeout_ms: None,
+            inline_media: false,
         }
+    }
+
+    pub fn with_inline_media(mut self, inline_media: bool) -> Self {
+        self.inline_media = inline_media;
+        self
     }
 
     pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {

@@ -85,6 +85,7 @@ async fn seed(store: &Arc<dyn Store>) -> String {
             headers: json!({}),
             timeout_ms: None,
             enabled: true,
+            inline_media: false,
             created_at: time::OffsetDateTime::now_utc(),
         })
         .await
@@ -141,6 +142,8 @@ async fn turso_backend_serves_and_logs_requests() {
     let path = format!("/tmp/opencode/turso-{}.db", Uuid::now_v7().simple());
     let _ = std::fs::remove_file(&path);
     let store: Arc<dyn Store> = Arc::new(TursoStore::open(&path).await.unwrap());
+    store.migrate().await.unwrap();
+    // Migrations must be safe to replay on an existing database.
     store.migrate().await.unwrap();
     let token = seed(&store).await;
     let master_key = MasterKey::new([9u8; 32]);
@@ -199,6 +202,8 @@ async fn turso_backend_changes_token_logging_mode() {
     let path = format!("/tmp/opencode/turso-logging-{}.db", Uuid::now_v7().simple());
     let _ = std::fs::remove_file(&path);
     let store: Arc<dyn Store> = Arc::new(TursoStore::open(&path).await.unwrap());
+    store.migrate().await.unwrap();
+    // Migrations must be safe to replay on an existing database.
     store.migrate().await.unwrap();
     let token = seed(&store).await;
     let user_id = store.list_users().await.unwrap()[0].id;
@@ -263,6 +268,8 @@ async fn turso_backend_runs_batch_jobs() {
     let path = format!("/tmp/opencode/turso-batch-{}.db", Uuid::now_v7().simple());
     let _ = std::fs::remove_file(&path);
     let store: Arc<dyn Store> = Arc::new(TursoStore::open(&path).await.unwrap());
+    store.migrate().await.unwrap();
+    // Migrations must be safe to replay on an existing database.
     store.migrate().await.unwrap();
     let token = seed(&store).await;
     let master_key = MasterKey::new([9u8; 32]);
@@ -399,16 +406,17 @@ async fn turso_management_token_and_catalog_crud() {
         headers: json!({}),
         timeout_ms: None,
         enabled: true,
+        inline_media: false,
         created_at: time::OffsetDateTime::now_utc(),
     };
     store.insert_provider(&provider).await.unwrap();
     let mut fetched = store.get_provider(provider.id).await.unwrap().unwrap();
     fetched.name = "renamed".to_string();
+    fetched.inline_media = true;
     store.update_provider(&fetched).await.unwrap();
-    assert_eq!(
-        store.get_provider(provider.id).await.unwrap().unwrap().name,
-        "renamed"
-    );
+    let fetched = store.get_provider(provider.id).await.unwrap().unwrap();
+    assert_eq!(fetched.name, "renamed");
+    assert!(fetched.inline_media);
     store.delete_provider(provider.id).await.unwrap();
 
     let model = ModelRecord {

@@ -59,6 +59,7 @@ pub async fn load_catalog(
             api_key,
             headers,
             timeout_ms: provider.timeout_ms.map(|value| value.max(0) as u64),
+            inline_media: provider.inline_media,
         });
     }
 

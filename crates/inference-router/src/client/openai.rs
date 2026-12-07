@@ -15,12 +15,16 @@ use inference_api::types::{
     ChatDelta, ChatEvent, ChatRequest, DecisionRequest, DecisionResponse, EmbeddingRequest,
     EmbeddingResponse, FinishReason, StreamOptions, Usage,
 };
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{CONTENT_DISPOSITION, HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::catalog::{ProviderConfig, ProviderKind};
 use crate::client::ProviderClient;
+use crate::client::media::{
+    MediaFetchOptions, MediaInliner, ProviderFile, ProviderFiles, filename_from_disposition,
+    read_body_limited, validate_file_id,
+};
 
 pub struct OpenAiCompatibleClient {
     base_url: String,
@@ -28,10 +32,18 @@ pub struct OpenAiCompatibleClient {
     headers: HeaderMap,
     http: reqwest::Client,
     include_usage: bool,
+    media: Option<MediaInliner>,
 }
 
 impl OpenAiCompatibleClient {
     pub fn new(config: &ProviderConfig) -> Result<Self, ApiError> {
+        Self::with_media(config, MediaFetchOptions::default())
+    }
+
+    pub fn with_media(
+        config: &ProviderConfig,
+        media_options: MediaFetchOptions,
+    ) -> Result<Self, ApiError> {
         let mut headers = HeaderMap::new();
         for (name, value) in &config.headers {
             let name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
@@ -49,12 +61,18 @@ impl OpenAiCompatibleClient {
             .map_err(|error| {
                 ApiError::internal(format!("could not build upstream client: {error}"))
             })?;
+        let media = if config.inline_media {
+            Some(MediaInliner::new(media_options)?)
+        } else {
+            None
+        };
         Ok(Self {
             base_url: config.base_url.trim_end_matches('/').to_string(),
             api_key: config.api_key.clone(),
             headers,
             http,
             include_usage: true,
+            media,
         })
     }
 
@@ -67,8 +85,8 @@ impl OpenAiCompatibleClient {
         format!("{}/{path}", self.base_url.trim_end_matches('/'))
     }
 
-    fn request(&self, url: &str) -> reqwest::RequestBuilder {
-        let mut request = self.http.post(url).headers(self.headers.clone());
+    fn request(&self, method: reqwest::Method, url: &str) -> reqwest::RequestBuilder {
+        let mut request = self.http.request(method, url).headers(self.headers.clone());
         if !self.api_key.is_empty() {
             request = request.bearer_auth(&self.api_key);
         }
@@ -136,6 +154,9 @@ impl ProviderClient for OpenAiCompatibleClient {
         let mut body = request;
         body.model = upstream_model.to_string();
         body.stream = Some(true);
+        if let Some(media) = &self.media {
+            media.inline_chat(&mut body, Some(self)).await?;
+        }
         if self.include_usage {
             body.stream_options = Some(StreamOptions {
                 include_usage: Some(true),
@@ -144,7 +165,7 @@ impl ProviderClient for OpenAiCompatibleClient {
         }
         let url = self.url("chat/completions");
         let response = self
-            .request(&url)
+            .request(reqwest::Method::POST, &url)
             .json(&body)
             .send()
             .await
@@ -162,9 +183,12 @@ impl ProviderClient for OpenAiCompatibleClient {
         _context: CallContext,
     ) -> Result<EmbeddingResponse, ApiError> {
         request.model = upstream_model.to_string();
+        if let Some(media) = &self.media {
+            media.inline_embeddings(&mut request).await?;
+        }
         let url = self.url("embeddings");
         let response = self
-            .request(&url)
+            .request(reqwest::Method::POST, &url)
             .json(&request)
             .send()
             .await
@@ -185,12 +209,15 @@ impl ProviderClient for OpenAiCompatibleClient {
     async fn decide(
         &self,
         _upstream_model: &str,
-        request: DecisionRequest,
+        mut request: DecisionRequest,
         _context: CallContext,
     ) -> Result<DecisionResponse, ApiError> {
+        if let Some(media) = &self.media {
+            media.inline_decision(&mut request).await?;
+        }
         let url = self.url("systemone");
         let response = self
-            .request(&url)
+            .request(reqwest::Method::POST, &url)
             .json(&request)
             .send()
             .await
@@ -206,6 +233,46 @@ impl ProviderClient for OpenAiCompatibleClient {
             usage.normalise();
         }
         Ok(response)
+    }
+}
+
+#[async_trait]
+impl ProviderFiles for OpenAiCompatibleClient {
+    async fn file_content(
+        &self,
+        file_id: &str,
+        max_bytes: usize,
+    ) -> Result<ProviderFile, ApiError> {
+        validate_file_id(file_id)?;
+        let url = self.url(&format!("files/{file_id}/content"));
+        let response = self
+            .request(reqwest::Method::GET, &url)
+            .send()
+            .await
+            .map_err(|error| {
+                if error.is_timeout() {
+                    ApiError::timeout("provider file download timed out")
+                } else {
+                    ApiError::upstream("provider file download failed")
+                }
+            })?;
+        let status = response.status();
+        if !status.is_success() {
+            if status == reqwest::StatusCode::NOT_FOUND {
+                return Err(ApiError::invalid_request(format!(
+                    "provider file {file_id} was not found"
+                ))
+                .with_param("file_id"));
+            }
+            return Err(self.error_from_response(response).await);
+        }
+        let filename = response
+            .headers()
+            .get(CONTENT_DISPOSITION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(filename_from_disposition);
+        let bytes = read_body_limited(response, max_bytes).await?;
+        Ok(ProviderFile { bytes, filename })
     }
 }
 

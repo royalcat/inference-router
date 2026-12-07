@@ -110,6 +110,7 @@ pub fn router_with_assets(
         .route(tokens::revoke)
         .route(providers::create)
         .route(providers::toggle)
+        .route(providers::toggle_inline_media)
         .route(models::create_model)
         .route(models::update_model)
         .route(models::toggle_model)

@@ -56,6 +56,7 @@ Implements `Engine` over deployments:
 - fallback and retry on retryable upstream errors
 - OpenAI-compatible upstream client with SSE parsing
 - native Ollama upstream client with NDJSON parsing
+- optional provider media inlining and provider file-id resolution
 - room for Anthropic and SystemOne clients
 
 ### `inference-server`
@@ -139,7 +140,9 @@ object store is added.
 
 OpenAI-compatible file batches are the primary contract:
 
-1. `POST /v1/files` stores a JSONL file in Postgres (`bytea`, 64 MB cap).
+1. `POST /v1/files` stores a JSONL file in Postgres (`bytea`, 64 MB cap). The
+   route has its own HTTP body cap (`INFERENCE_FILES_MAX_BODY_BYTES`, inheriting
+   `INFERENCE_MAX_BODY_BYTES` by default).
 2. `POST /v1/batches` validates and enqueues items.
 3. Workers claim items with `FOR UPDATE SKIP LOCKED` on Postgres or
    `BEGIN IMMEDIATE` on Turso.
@@ -150,6 +153,23 @@ OpenAI-compatible file batches are the primary contract:
 Cancellation flips `cancel_requested`; pending items are not claimed and the job
 is finalized as cancelled. Revoking a token makes pending items fail with an
 authentication error.
+
+## Provider media inlining
+
+A provider can set `inline_media` when its upstream cannot fetch remote URLs.
+The provider client then rewrites the request before sending it:
+
+- chat `image_url` and `video_url` values become data URLs;
+- chat `file_data` URLs become bare base64;
+- provider `file_id` references are downloaded from
+  `GET {base_url}/files/{id}/content` and inlined as base64;
+- multimodal embedding input and SystemOne decision media get the same
+  URL-to-data-URL treatment.
+
+The inliner uses a separate HTTP client with no provider credentials, blocks
+loopback and private destinations unless `INFERENCE_MEDIA_FETCH_ALLOW_PRIVATE`
+is set, validates every redirect hop, and caps each asset at 20 MiB. Request
+logs keep the original URLs because the body is captured before routing.
 
 ## Topcoat and axum
 

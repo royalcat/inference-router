@@ -20,6 +20,10 @@ use crate::types::{
 #[derive(Debug, Clone)]
 pub struct Limits {
     pub max_body_bytes: usize,
+    /// HTTP body cap for `POST /v1/files`. `0` disables the adapter cap.
+    ///
+    /// The host's batch storage may still enforce its own file size limit.
+    pub files_max_body_bytes: usize,
     pub max_batch_items: usize,
     pub request_timeout: Option<Duration>,
     pub stream_idle_timeout: Option<Duration>,
@@ -29,6 +33,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_body_bytes: 32 * 1024 * 1024,
+            files_max_body_bytes: 32 * 1024 * 1024,
             max_batch_items: 50_000,
             request_timeout: Some(Duration::from_secs(600)),
             stream_idle_timeout: Some(Duration::from_secs(300)),

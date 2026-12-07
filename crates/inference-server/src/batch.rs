@@ -22,7 +22,7 @@ use crate::store::{
     BatchFileRecord, BatchItemRecord, BatchJobRecord, BatchOutputItem, ClaimedBatchItem, Store,
 };
 
-const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ITEMS: usize = 50_000;
 
 #[derive(Clone)]
@@ -128,7 +128,8 @@ impl BatchService for Batches {
             return Err(ApiError::invalid_request(format!(
                 "file exceeds the {} byte limit",
                 MAX_FILE_BYTES
-            )));
+            ))
+            .with_status(413));
         }
         let (user_id, token_id) = principal_ids(context)?;
         let now = OffsetDateTime::now_utc();

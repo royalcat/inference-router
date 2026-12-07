@@ -133,6 +133,7 @@ impl ApiState {
 /// behind a prefix-preserving adapter).
 pub fn router(state: ApiState) -> Router {
     let body_limit = state.service.limits().max_body_bytes;
+    let files_body_limit = state.service.limits().files_max_body_bytes;
     Router::new()
         .route("/health", get(health))
         .route("/v1/models", get(list_models))
@@ -158,7 +159,10 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/delete", any(ollama_unsupported))
         .route("/api/push", any(ollama_unsupported))
         .route("/api/blobs/{*path}", any(ollama_unsupported))
-        .route("/v1/files", post(create_file))
+        .route(
+            "/v1/files",
+            post(create_file).layer(body_limit_layer(files_body_limit)),
+        )
         .route("/v1/files/{id}", get(get_file))
         .route("/v1/files/{id}/content", get(get_file_content))
         .route("/v1/batches", post(create_batch).get(list_batches))
@@ -167,6 +171,15 @@ pub fn router(state: ApiState) -> Router {
         .layer(DefaultBodyLimit::max(body_limit))
         .layer(middleware::from_fn_with_state(state.clone(), authenticate))
         .with_state(state)
+}
+
+/// A route-level body limit. `0` disables only this route's adapter cap.
+fn body_limit_layer(limit: usize) -> DefaultBodyLimit {
+    if limit == 0 {
+        DefaultBodyLimit::disable()
+    } else {
+        DefaultBodyLimit::max(limit)
+    }
 }
 
 async fn authenticate(
@@ -681,12 +694,7 @@ async fn create_file(
                         match field.bytes().await {
                             Ok(bytes) => content = Some(bytes),
                             Err(error) => {
-                                return error_response(
-                                    "/v1/files",
-                                    &ApiError::invalid_request(format!(
-                                        "could not read file field: {error}"
-                                    )),
-                                );
+                                return error_response("/v1/files", &multipart_error(error));
                             }
                         }
                     }
@@ -700,10 +708,7 @@ async fn create_file(
             }
             Ok(None) => break,
             Err(error) => {
-                return error_response(
-                    "/v1/files",
-                    &ApiError::invalid_request(format!("invalid multipart body: {error}")),
-                );
+                return error_response("/v1/files", &multipart_error(error));
             }
         }
     }
@@ -721,6 +726,11 @@ async fn create_file(
         Ok(file) => (StatusCode::OK, Json(file)).into_response(),
         Err(error) => error_response("/v1/files", &error),
     }
+}
+
+fn multipart_error(error: axum::extract::multipart::MultipartError) -> ApiError {
+    let status = error.status().as_u16();
+    ApiError::invalid_request(format!("invalid multipart body: {error}")).with_status(status)
 }
 
 async fn get_file(

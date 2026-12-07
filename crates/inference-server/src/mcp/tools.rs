@@ -94,6 +94,7 @@ struct ProviderCreateInput {
     api_key: Option<String>,
     timeout_ms: Option<i32>,
     enabled: Option<bool>,
+    inline_media: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema, Default)]
@@ -106,6 +107,7 @@ struct ProviderUpdateInput {
     clear_api_key: Option<bool>,
     timeout_ms: Option<i32>,
     enabled: Option<bool>,
+    inline_media: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -286,7 +288,7 @@ impl RouterHandler {
 
     #[tool(
         name = "create_provider",
-        description = "Create an upstream provider. The API key is encrypted at rest.",
+        description = "Create an upstream provider. The API key is encrypted at rest. inline_media fetches remote media and sends base64 upstream.",
         annotations(destructive_hint = false)
     )]
     async fn create_provider(
@@ -307,6 +309,7 @@ impl RouterHandler {
                     api_key: input.api_key,
                     timeout_ms: input.timeout_ms,
                     enabled: input.enabled,
+                    inline_media: input.inline_media,
                 },
             )
             .await
@@ -316,7 +319,7 @@ impl RouterHandler {
 
     #[tool(
         name = "update_provider",
-        description = "Update a provider. Set clear_api_key to remove the stored key.",
+        description = "Update a provider. Set clear_api_key to remove the stored key. inline_media fetches remote media and sends base64 upstream.",
         annotations(destructive_hint = false, idempotent_hint = true)
     )]
     async fn update_provider(
@@ -339,6 +342,7 @@ impl RouterHandler {
                     clear_api_key: input.clear_api_key,
                     timeout_ms: input.timeout_ms,
                     enabled: input.enabled,
+                    inline_media: input.inline_media,
                 },
             )
             .await

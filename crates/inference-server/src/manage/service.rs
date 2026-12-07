@@ -187,6 +187,7 @@ impl ControlPlane {
             headers: json!({}),
             timeout_ms,
             enabled: input.enabled.unwrap_or(true),
+            inline_media: input.inline_media.unwrap_or(false),
             created_at: OffsetDateTime::now_utc(),
         };
         self.store.insert_provider(&record).await?;
@@ -230,6 +231,9 @@ impl ControlPlane {
         if let Some(enabled) = input.enabled {
             record.enabled = enabled;
         }
+        if let Some(inline_media) = input.inline_media {
+            record.inline_media = inline_media;
+        }
         if input.clear_api_key.unwrap_or(false) {
             record.api_key_ciphertext = None;
         } else if let Some(api_key) = input
@@ -249,7 +253,11 @@ impl ControlPlane {
             actor,
             "provider.updated",
             Some(&record.name),
-            json!({"id": record.id, "enabled": record.enabled}),
+            json!({
+                "id": record.id,
+                "enabled": record.enabled,
+                "inline_media": record.inline_media,
+            }),
         )
         .await;
         let warning = self.reload().await;
@@ -926,6 +934,8 @@ pub struct CreateProvider {
     pub timeout_ms: Option<i32>,
     #[serde(default)]
     pub enabled: Option<bool>,
+    #[serde(default)]
+    pub inline_media: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -944,6 +954,8 @@ pub struct UpdateProvider {
     pub timeout_ms: Option<i32>,
     #[serde(default)]
     pub enabled: Option<bool>,
+    #[serde(default)]
+    pub inline_media: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -954,6 +966,7 @@ pub struct ProviderView {
     pub base_url: String,
     pub timeout_ms: Option<i32>,
     pub enabled: bool,
+    pub inline_media: bool,
     pub has_api_key: bool,
     pub created_at: String,
 }
@@ -967,6 +980,7 @@ impl From<ProviderRecord> for ProviderView {
             base_url: record.base_url,
             timeout_ms: record.timeout_ms,
             enabled: record.enabled,
+            inline_media: record.inline_media,
             has_api_key: record.api_key_ciphertext.is_some(),
             created_at: timestamp(record.created_at),
         }
