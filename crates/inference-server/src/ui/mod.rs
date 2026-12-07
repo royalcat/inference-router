@@ -3,6 +3,7 @@
 pub mod batches;
 pub mod components;
 pub mod dashboard;
+pub mod error;
 pub mod fonts;
 pub mod icons;
 pub mod layout;
@@ -18,16 +19,13 @@ use std::time::Duration;
 
 use axum::Router;
 use topcoat::asset::{Asset, AssetBundle, RouterBuilderAssetExt};
-use topcoat::context::Cx;
 use topcoat::cookie::CookieLayer;
 use topcoat::font::RouterBuilderFontExt;
-use topcoat::router::content::Html;
 use topcoat::router::tower::TowerRoute;
-use topcoat::router::{Router as TopcoatRouter, module_router};
+use topcoat::router::{Router as TopcoatRouter, module_router, not_found};
 use topcoat::runtime::RuntimeLayer;
 use topcoat::session::SessionLifetime;
-use topcoat::view::{View, ViewExt};
-use topcoat::{Result, tailwind};
+use topcoat::tailwind;
 
 use crate::app::ReloadableEngine;
 use crate::config::Config;
@@ -37,6 +35,10 @@ use crate::oidc::OidcClient;
 use crate::sessions::{SESSION_LIFETIME_DAYS, oops};
 use crate::store::Store;
 use crate::ui::fonts::GEIST;
+
+// Route every unmatched URL through the layout so the shell's error boundary
+// can render a branded not-found page instead of a bare 404 response.
+not_found!("/");
 
 pub const STYLESHEET: Asset = tailwind::stylesheet!();
 
@@ -94,13 +96,14 @@ pub fn router_with_assets(
     module_router!()
         .font(GEIST)
         .layout(layout::shell)
+        .page(not_found)
         .page(dashboard::page)
         .page(requests::detail)
         .page(models::edit_model)
         .page(models::edit_deployment)
+        .page(login::bootstrap_login)
+        .page(login::oidc_callback)
         .route(login::oidc_start)
-        .route(login::oidc_callback)
-        .route(login::bootstrap_login)
         .route(login::logout)
         .route(tokens::create)
         .route(tokens::update_logging)
@@ -139,6 +142,7 @@ pub fn router_with_assets(
         .with(SessionLifetime(Duration::from_secs(
             SESSION_LIFETIME_DAYS as u64 * 24 * 60 * 60,
         )))
+        .layer(error::branded)
         .layer(CookieLayer::new())
         .layer(RuntimeLayer::new())
         .build()
@@ -219,10 +223,33 @@ pub fn millis(value: i64) -> String {
     }
 }
 
-/// Render a view into an HTML response for a `#[route]` handler.
-pub async fn render_html(view: impl View, cx: &Cx) -> Result<Html<String>> {
-    let handle = view.single().await?;
-    Ok(Html(handle.render(cx)))
+/// A client-safe validation error for a UI handler.
+///
+/// The UI error handling renders it as a 400 page with the message.
+pub fn page_error(message: &str) -> topcoat::Error {
+    topcoat::router::error::bad_request(message).into()
+}
+
+/// Render an internal error without leaking details.
+pub fn internal(error: impl std::fmt::Display) -> topcoat::Error {
+    oops(error)
+}
+
+/// Map a management error onto the matching response status for the UI.
+///
+/// The error boundary or the branded error layer renders the response, so the
+/// concrete router error type decides both the status and the message shown.
+pub fn manage_error(failure: crate::manage::error::ManageError) -> topcoat::Error {
+    use topcoat::router::StatusCode;
+    use topcoat::router::error as router_error;
+
+    match failure.status {
+        StatusCode::UNAUTHORIZED => router_error::unauthorized().into(),
+        StatusCode::FORBIDDEN => router_error::forbidden().into(),
+        StatusCode::NOT_FOUND => router_error::not_found().into(),
+        status if status.is_client_error() => router_error::bad_request(&failure.message).into(),
+        _ => topcoat::Error::msg(failure.message),
+    }
 }
 
 /// Record an admin action without failing the request.
@@ -235,14 +262,4 @@ pub async fn audit(
     if let Err(error) = store.audit(actor, action, target, None).await {
         tracing::warn!(%error, "could not write audit log");
     }
-}
-
-/// Render a page-level error.
-pub fn page_error(message: &str) -> topcoat::Error {
-    topcoat::Error::msg(message.to_string())
-}
-
-/// Render an internal error without leaking details.
-pub fn internal(error: impl std::fmt::Display) -> topcoat::Error {
-    oops(error)
 }

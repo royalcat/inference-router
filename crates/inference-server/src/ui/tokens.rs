@@ -5,11 +5,11 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use time::OffsetDateTime;
 use topcoat::Result;
-use topcoat::context::{Cx, context};
+use topcoat::context::{Cx, context, try_context};
 use topcoat::icon;
-use topcoat::router::content::{Form, Html};
-use topcoat::router::error::see_other;
-use topcoat::router::{page, route};
+use topcoat::router::content::Form;
+use topcoat::router::error::{rewrite, see_other};
+use topcoat::router::{Body, HeaderMap, HeaderValue, Method, header, page, route};
 use topcoat::view::{View, attributes, component, view};
 
 use crate::manage::service::Actor;
@@ -21,7 +21,7 @@ use crate::ui::components::{
     table_body, table_cell, table_head, table_header, table_row,
 };
 use crate::ui::icons::feather;
-use crate::ui::{WebApp, compact, money, relative, render_html, thousands};
+use crate::ui::{WebApp, compact, manage_error, money, relative, thousands};
 
 struct TokenRow {
     record: TokenRecord,
@@ -50,6 +50,20 @@ pub struct RevokeTokenForm {
 pub struct LoggingForm {
     id: uuid::Uuid,
     log_mode: String,
+}
+
+/// One-time plaintext token carried from the create route to this page.
+struct CreatedToken(String);
+
+/// A token form error carried from the create route to this page.
+struct TokenFormError(String);
+
+/// Re-render the tokens page as a GET after a form submission.
+fn show_tokens<T: std::any::Any + Send + Sync>(value: T) -> Result<()> {
+    Err(rewrite("/tokens", Body::empty())
+        .method(Method::GET)
+        .with(value)
+        .into())
 }
 
 /// Inline logging selector for an existing token.
@@ -100,20 +114,18 @@ fn log_mode_tone(log_mode: &str) -> BadgeTone {
 
 #[page]
 async fn page(cx: &Cx) -> Result<impl View> {
-    render(cx, None, None).await
+    let created = try_context::<CreatedToken>(cx).map(|token| token.0.clone());
+    let error = try_context::<TokenFormError>(cx).map(|error| error.0.clone());
+    render(cx, created, error).await
 }
 
 #[route(POST "/tokens")]
-pub async fn create(cx: &Cx, Form(form): Form<CreateTokenForm>) -> Result<Html<String>> {
+pub async fn create(cx: &Cx, Form(form): Form<CreateTokenForm>) -> Result<()> {
     let app = context::<WebApp>(cx);
     let user = require(cx, &app.store).await?;
     let name = form.name.trim();
     if name.is_empty() {
-        return render_html(
-            render(cx, None, Some("Token name is required.".to_string())).await?,
-            cx,
-        )
-        .await;
+        return show_tokens(TokenFormError("Token name is required.".to_string()));
     }
     let log_mode = form
         .log_mode
@@ -133,7 +145,7 @@ pub async fn create(cx: &Cx, Form(form): Form<CreateTokenForm>) -> Result<Html<S
         .expires_days
         .filter(|days| *days > 0)
         .map(|days| OffsetDateTime::now_utc() + time::Duration::days(days));
-    let created = match app
+    match app
         .control
         .create_api_token(
             Actor::ui(Some(user.user_id)),
@@ -147,16 +159,13 @@ pub async fn create(cx: &Cx, Form(form): Form<CreateTokenForm>) -> Result<Html<S
         )
         .await
     {
-        Ok(created) => created,
-        Err(error) => {
-            return render_html(render(cx, None, Some(error.message)).await?, cx).await;
-        }
-    };
-    render_html(render(cx, Some(created.plaintext), None).await?, cx).await
+        Ok(created) => show_tokens(CreatedToken(created.plaintext)),
+        Err(error) => show_tokens(TokenFormError(error.message)),
+    }
 }
 
 #[route(POST "/tokens/logging")]
-pub async fn update_logging(cx: &Cx, Form(form): Form<LoggingForm>) -> Result<Html<String>> {
+pub async fn update_logging(cx: &Cx, Form(form): Form<LoggingForm>) -> Result<()> {
     let app = context::<WebApp>(cx);
     let user = require(cx, &app.store).await?;
     match app
@@ -170,7 +179,7 @@ pub async fn update_logging(cx: &Cx, Form(form): Form<LoggingForm>) -> Result<Ht
         .await
     {
         Ok(_) => Err(see_other(format!("/tokens#token-{}", form.id)).into()),
-        Err(error) => render_html(render(cx, None, Some(error.message)).await?, cx).await,
+        Err(error) => show_tokens(TokenFormError(error.message)),
     }
 }
 
@@ -181,7 +190,7 @@ pub async fn revoke(cx: &Cx, Form(form): Form<RevokeTokenForm>) -> Result<()> {
     app.control
         .revoke_api_token(Actor::ui(Some(user.user_id)), user.user_id, form.id)
         .await
-        .map_err(|error| topcoat::Error::msg(error.message))?;
+        .map_err(manage_error)?;
     Err(see_other("/tokens").into())
 }
 
@@ -223,8 +232,13 @@ async fn render(cx: &Cx, created: Option<String>, error: Option<String>) -> Resu
     let requests: i64 = tokens.iter().map(|token| token.requests).sum();
     let total_tokens: i64 = tokens.iter().map(|token| token.tokens).sum();
     let cost: f64 = tokens.iter().map(|token| token.cost).sum();
+    let mut headers = HeaderMap::new();
+    if created.is_some() {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
 
     Ok(view! {
+        (headers)
         page_header(
             title: "API tokens",
             description: "Tokens authenticate the inference API. Each token has its own logging policy and usage.",

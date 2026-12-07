@@ -11,6 +11,8 @@ use topcoat::view::{
     Attributes, Child, Class, StaticClass, View, attributes, class, component, view,
 };
 
+use crate::ui::icons::feather;
+
 /// The visual style of a [`button`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ButtonVariant {
@@ -385,6 +387,32 @@ pub async fn empty_state(
                 <div class="mt-4">(child)</div>
             </div>
         )
+    })
+}
+
+/// Branded error panel used by the shell's error boundary.
+#[component]
+pub async fn error_card(
+    cx: &Cx,
+    status: u16,
+    #[into] title: String,
+    #[into] message: String,
+) -> Result<impl View> {
+    Ok(view! {
+        <section class="mx-auto flex max-w-lg flex-col items-center py-16 text-center">
+            <span class="flex size-11 items-center justify-center rounded-xl bg-destructive/10 text-destructive">
+                icon::icon(data: feather::ALERT_TRIANGLE, attrs: attributes! { class="size-5" })
+            </span>
+            <p class="mt-4 font-mono text-xs text-muted-foreground">(format!("Error {status}"))</p>
+            <h1 class="mt-1 text-2xl font-semibold tracking-tight">(title)</h1>
+            <p class="mt-2 max-w-md text-sm text-muted-foreground">(message)</p>
+            <a
+                class=(class!(button_variants(ButtonVariant::Outline, ButtonSize::Sm), "mt-6"))
+                href="/"
+            >
+                "Back to dashboard"
+            </a>
+        </section>
     })
 }
 

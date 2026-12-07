@@ -9,11 +9,14 @@ use topcoat::context::{Cx, context};
 use topcoat::icon::{self, IconData};
 use topcoat::router::request::original_uri;
 use topcoat::router::{Slot, layout};
-use topcoat::view::{Unescaped, View, ViewExt, attributes, class, component, view};
+use topcoat::view::{
+    Child, Unescaped, View, ViewExt, attributes, class, component, error_boundary, view,
+};
 
 use crate::sessions::current;
 use crate::ui::WebApp;
-use crate::ui::components::{ButtonSize, ButtonVariant, button, button_variants};
+use crate::ui::components::{ButtonSize, ButtonVariant, button, button_variants, error_card};
+use crate::ui::error::{error_details, is_response_error};
 use crate::ui::fonts::GEIST;
 use crate::ui::icons::feather;
 
@@ -152,6 +155,26 @@ fn section(path: &str) -> (&'static str, &'static str) {
     }
 }
 
+/// Wrap page content in the shell's branded error boundary.
+#[component]
+async fn page_content(cx: &Cx, #[default] child: Child<'_>) -> Result<impl View> {
+    Ok(view! {
+        error_boundary(
+            fallback: |error| {
+                if is_response_error(&error) {
+                    return Err(error);
+                }
+                let (status, title, message) = error_details(&error);
+                Ok(view! {
+                    (status)
+                    error_card(status: status.as_u16(), title: title, message: message)
+                })
+            },
+            (child)
+        )
+    })
+}
+
 #[layout("/")]
 pub async fn shell(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
     let app = context::<WebApp>(cx);
@@ -261,7 +284,7 @@ pub async fn shell(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                                     </form>
                                 </div>
                             </header>
-                            <main class="mx-auto w-full max-w-[1400px] flex-1 px-4 py-6 lg:px-8 lg:py-8">(slot)</main>
+                            <main class="mx-auto w-full max-w-[1400px] flex-1 px-4 py-6 lg:px-8 lg:py-8">page_content((slot))</main>
                         </div>
                     </div>
                     <script>(Unescaped::new_unchecked(PAGE_SCRIPTS))</script>
@@ -295,7 +318,7 @@ pub async fn shell(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                             <span class="mt-1 text-xs text-muted-foreground">"Gateway"</span>
                         </span>
                     </a>
-                    <div class="w-full max-w-md">(slot)</div>
+                    <div class="w-full max-w-md">page_content((slot))</div>
                     <p class="mt-8 text-xs text-muted-foreground">"Inference API · /v1 · /api/v1 · /api"</p>
                 </div>
                 <script>(Unescaped::new_unchecked(PAGE_SCRIPTS))</script>

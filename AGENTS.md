@@ -296,14 +296,29 @@ canonical `ToolCall`s with synthesized IDs. A 200 response containing an
 - `topcoat::font::link` needs the font route and resolver registered on the
   router; `router_with_assets` calls `.font(GEIST)` for that. Adding a second
   font means adding another `.font(...)` call.
-- `#[page]` returns `View`; `#[route]` returns `IntoResponse`. Use
-  `render_html` for a view from a route, or return `Result<()>` for a redirect.
-- Browser form POST handlers must finish with `see_other` (HTTP 303), never
-  `topcoat::router::error::redirect`. `redirect` is a 307: browsers replay the
-  POST body against the target, which yields bogus
+- Layouts wrap pages only. A `#[route]` handler bypasses the shell, so it must
+  never render page markup: answer with `#[page(METHOD "path")]` (registered
+  with `.page(...)`) whenever the response is HTML, and use `#[route]` only for
+  redirects, downloads and JSON. There is no `render_html` helper.
+- A form POST that must display its result — a one-time token secret or a
+  validation error — rewrites to the GET page instead of redirecting:
+  `Err(rewrite(path, Body::empty()).method(Method::GET).with(FlashValue).into())`,
+  then the page reads `try_context::<FlashValue>(cx)`. This keeps the layout,
+  avoids the POST-resubmit prompt and cannot mint a duplicate token on reload.
+- Browser form POST handlers must finish with `see_other` (HTTP 303) or an
+  internal `rewrite`, never `topcoat::router::error::redirect`. `redirect` is a
+  307: browsers replay the POST body against the target, which yields bogus
   `invalid form value: missing field ...` errors and can duplicate writes when
   the target is another create handler. `SeeOther` also works for GET
   navigation, so use it for every UI redirect.
+- Router errors do not inherit a layout. `layout::shell` wraps the page slot in
+  `error_boundary` for page failures, the `ui::error::branded` layer rewrites
+  route failures to `/error`, and `not_found!("/")` routes unknown URLs through
+  the shell. Both use `ui::error::error_details`, which brands
+  400/401/403/404/405/413/429/503/500 responses and rethrows redirect/rewrite
+  errors. Client-safe validation uses `page_error` (400), management errors use
+  `manage_error` so their status survives, and 5xx details stay out of the
+  response.
 - Topcoat assets must be staged next to the binary:
   `topcoat asset bundle --package inference-server`.
 - The dashboard's top-model bars use the existing `usage_summary` call; there is

@@ -3,18 +3,17 @@
 use topcoat::Result;
 use topcoat::context::{Cx, context};
 use topcoat::icon;
-use topcoat::router::content::Html;
-use topcoat::router::error::see_other;
+use topcoat::router::error::{bad_request, see_other};
 use topcoat::router::{page, query_params, route};
 use topcoat::view::{View, attributes, class, view};
 
 use crate::bootstrap;
-use crate::sessions::{self, current};
+use crate::sessions::{self, current, oops};
+use crate::ui::WebApp;
 use crate::ui::components::{
     ButtonSize, ButtonVariant, button, button_variants, card, card_content,
 };
 use crate::ui::icons::feather;
-use crate::ui::{WebApp, page_error, render_html};
 
 const BOOTSTRAP_COMMAND: &str = "inference-router admin bootstrap --email you@example.com";
 
@@ -88,54 +87,43 @@ async fn page(cx: &Cx) -> Result<impl View> {
     })
 }
 
-#[route(GET "/login/bootstrap")]
-pub async fn bootstrap_login(cx: &Cx) -> Result<Html<String>> {
+#[page(GET "/login/bootstrap")]
+pub async fn bootstrap_login(cx: &Cx) -> Result<impl View> {
     let app = context::<WebApp>(cx);
     let query = query_params::<BootstrapQuery>(cx)?;
-    let Some(token) = query.token.as_deref().filter(|value| !value.is_empty()) else {
-        return render_html(
-            view! {
-                <p class="text-sm text-muted-foreground">
-                    "This bootstrap link is missing its token."
-                </p>
-            },
-            cx,
-        )
-        .await;
+    let problem = if let Some(token) = query.token.as_deref().filter(|value| !value.is_empty()) {
+        match bootstrap::consume(&app.store, token)
+            .await
+            .map_err(crate::sessions::oops)?
+        {
+            Some(user_id) => {
+                sessions::start(cx, &app.store, user_id).await?;
+                return Err(see_other("/").into());
+            }
+            None => Some("This bootstrap link is invalid or has expired."),
+        }
+    } else {
+        Some("This bootstrap link is missing its token.")
     };
-    let Some(user_id) = bootstrap::consume(&app.store, token)
-        .await
-        .map_err(crate::sessions::oops)?
-    else {
-        return render_html(
-            view! {
-                <p class="text-sm text-muted-foreground">
-                    "This bootstrap link is invalid or has expired."
-                </p>
-            },
-            cx,
-        )
-        .await;
-    };
-    sessions::start(cx, &app.store, user_id).await?;
-    Err(see_other("/").into())
+    Ok(view! {
+        if let Some(problem) = problem {
+            <p class="text-sm text-muted-foreground">(problem)</p>
+        }
+    })
 }
 
 #[route(GET "/auth/oidc/start")]
 pub async fn oidc_start(cx: &Cx) -> Result<()> {
     let app = context::<WebApp>(cx);
     let Some(oidc) = &app.oidc else {
-        return Err(page_error("SSO is not configured"));
+        return Err(bad_request("SSO is not configured").into());
     };
-    let url = oidc
-        .begin(&app.store, "/")
-        .await
-        .map_err(|error| page_error(&error.to_string()))?;
+    let url = oidc.begin(&app.store, "/").await.map_err(oops)?;
     Err(see_other(url.as_str()).into())
 }
 
-#[route(GET "/auth/oidc/callback")]
-pub async fn oidc_callback(cx: &Cx) -> Result<Html<String>> {
+#[page(GET "/auth/oidc/callback")]
+pub async fn oidc_callback(cx: &Cx) -> Result<impl View> {
     let app = context::<WebApp>(cx);
     let query = query_params::<CallbackQuery>(cx)?;
     let result: std::result::Result<(uuid::Uuid, String), String> = async {
@@ -177,34 +165,30 @@ pub async fn oidc_callback(cx: &Cx) -> Result<Html<String>> {
     }
 
     let message = failure.unwrap_or_else(|| "Sign-in failed.".to_string());
-    render_html(
-        view! {
-            <section>
-                card(
-                    card_content(
-                        <div class="flex flex-col">
-                            <span class="flex size-10 items-center justify-center rounded-lg bg-destructive/10 text-destructive">
-                                icon::icon(data: feather::ALERT_TRIANGLE, attrs: attributes! { class="size-5" })
-                            </span>
-                            <h1 class="mt-4 text-xl font-semibold tracking-tight">"Sign-in failed"</h1>
-                            <p class="mt-1 text-sm text-muted-foreground">(message)</p>
-                            <a
-                                class=(class!(
-                                    button_variants(ButtonVariant::Outline, ButtonSize::Md),
-                                    "mt-6 w-full",
-                                ))
-                                href="/login"
-                            >
-                                "Back to sign in"
-                            </a>
-                        </div>
-                    )
+    Ok(view! {
+        <section>
+            card(
+                card_content(
+                    <div class="flex flex-col">
+                        <span class="flex size-10 items-center justify-center rounded-lg bg-destructive/10 text-destructive">
+                            icon::icon(data: feather::ALERT_TRIANGLE, attrs: attributes! { class="size-5" })
+                        </span>
+                        <h1 class="mt-4 text-xl font-semibold tracking-tight">"Sign-in failed"</h1>
+                        <p class="mt-1 text-sm text-muted-foreground">(message)</p>
+                        <a
+                            class=(class!(
+                                button_variants(ButtonVariant::Outline, ButtonSize::Md),
+                                "mt-6 w-full",
+                            ))
+                            href="/login"
+                        >
+                            "Back to sign in"
+                        </a>
+                    </div>
                 )
-            </section>
-        },
-        cx,
-    )
-    .await
+            )
+        </section>
+    })
 }
 
 #[route(POST "/logout")]

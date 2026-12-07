@@ -1,6 +1,5 @@
 //! Virtual models and deployments.
 
-use axum::http::StatusCode;
 use serde::Deserialize;
 use topcoat::Result;
 use topcoat::context::{Cx, context};
@@ -21,7 +20,7 @@ use crate::ui::components::{
     table_cell, table_head, table_header, table_row,
 };
 use crate::ui::icons::feather;
-use crate::ui::{WebApp, internal, page_error, thousands};
+use crate::ui::{WebApp, internal, manage_error, page_error, thousands};
 
 #[derive(Debug, Deserialize)]
 pub struct ModelForm {
@@ -611,7 +610,7 @@ pub async fn edit_model(cx: &Cx) -> Result<impl View> {
         .control
         .get_model(model_id)
         .await
-        .map_err(manage_page_error)?;
+        .map_err(manage_error)?;
     let capabilities = model.capabilities;
     let policy: RoutingPolicy = serde_json::from_value(model.policy.clone()).unwrap_or_default();
     let context_length = model
@@ -788,7 +787,7 @@ pub async fn edit_deployment(cx: &Cx) -> Result<impl View> {
         .control
         .get_deployment(query.id)
         .await
-        .map_err(manage_page_error)?;
+        .map_err(manage_error)?;
     let deployment_id = deployment.id;
     let model_id = deployment.model_id.clone();
     let provider_id = deployment.provider_id;
@@ -998,7 +997,7 @@ pub async fn create_model(cx: &Cx, Form(form): Form<ModelForm>) -> Result<()> {
             },
         )
         .await
-        .map_err(|error| page_error(&error.message))?;
+        .map_err(manage_error)?;
     Err(see_other("/models").into())
 }
 
@@ -1037,7 +1036,7 @@ pub async fn create_deployment(cx: &Cx, Form(form): Form<DeploymentForm>) -> Res
             },
         )
         .await
-        .map_err(|error| page_error(&error.message))?;
+        .map_err(manage_error)?;
     Err(see_other("/models").into())
 }
 
@@ -1081,7 +1080,7 @@ pub async fn update_model(cx: &Cx, Form(form): Form<ModelEditForm>) -> Result<()
             },
         )
         .await
-        .map_err(|error| page_error(&error.message))?;
+        .map_err(manage_error)?;
     Err(see_other("/models").into())
 }
 
@@ -1103,7 +1102,7 @@ pub async fn toggle_model(cx: &Cx, Form(form): Form<ModelToggleForm>) -> Result<
             },
         )
         .await
-        .map_err(|error| page_error(&error.message))?;
+        .map_err(manage_error)?;
     Err(see_other("/models").into())
 }
 
@@ -1118,7 +1117,7 @@ pub async fn delete_model(cx: &Cx, Form(form): Form<ModelDeleteForm>) -> Result<
     app.control
         .delete_model(Actor::ui(Some(user.user_id)), model_id)
         .await
-        .map_err(|error| page_error(&error.message))?;
+        .map_err(manage_error)?;
     Err(see_other("/models").into())
 }
 
@@ -1157,7 +1156,7 @@ pub async fn update_deployment(cx: &Cx, Form(form): Form<DeploymentEditForm>) ->
             },
         )
         .await
-        .map_err(|error| page_error(&error.message))?;
+        .map_err(manage_error)?;
     Err(see_other("/models").into())
 }
 
@@ -1175,7 +1174,7 @@ pub async fn toggle_deployment(cx: &Cx, Form(form): Form<DeploymentToggleForm>) 
             },
         )
         .await
-        .map_err(|error| page_error(&error.message))?;
+        .map_err(manage_error)?;
     Err(see_other("/models").into())
 }
 
@@ -1186,7 +1185,7 @@ pub async fn delete_deployment(cx: &Cx, Form(form): Form<DeploymentDeleteForm>) 
     app.control
         .delete_deployment(Actor::ui(Some(user.user_id)), form.id)
         .await
-        .map_err(|error| page_error(&error.message))?;
+        .map_err(manage_error)?;
     Err(see_other("/models").into())
 }
 
@@ -1196,14 +1195,6 @@ fn parse_policy_kind(value: &str) -> Result<PolicyKind> {
         "weighted" => Ok(PolicyKind::Weighted),
         "round_robin" => Ok(PolicyKind::RoundRobin),
         _ => Err(page_error("unknown routing policy")),
-    }
-}
-
-fn manage_page_error(error: crate::manage::error::ManageError) -> topcoat::Error {
-    if error.status == StatusCode::NOT_FOUND {
-        not_found().into()
-    } else {
-        page_error(&error.message)
     }
 }
 

@@ -3,11 +3,11 @@
 use serde::Deserialize;
 use time::OffsetDateTime;
 use topcoat::Result;
-use topcoat::context::{Cx, context};
+use topcoat::context::{Cx, context, try_context};
 use topcoat::icon;
-use topcoat::router::content::{Form, Html};
-use topcoat::router::error::see_other;
-use topcoat::router::{page, route};
+use topcoat::router::content::Form;
+use topcoat::router::error::{rewrite, see_other};
+use topcoat::router::{Body, HeaderMap, HeaderValue, Method, header, page, route};
 use topcoat::view::{View, attributes, component, view};
 use uuid::Uuid;
 
@@ -20,7 +20,7 @@ use crate::ui::components::{
     table_head, table_header, table_row,
 };
 use crate::ui::icons::feather;
-use crate::ui::{WebApp, datetime, page_error, render_html};
+use crate::ui::{WebApp, datetime, manage_error};
 
 #[derive(Debug, Deserialize)]
 pub struct CreateManagementTokenForm {
@@ -34,6 +34,20 @@ pub struct CreateManagementTokenForm {
 #[derive(Debug, Deserialize)]
 pub struct RevokeManagementTokenForm {
     id: Uuid,
+}
+
+/// One-time plaintext management token carried to the settings page.
+struct CreatedManagementToken(String);
+
+/// A management-token form error carried to the settings page.
+struct ManagementTokenFormError(String);
+
+/// Re-render the settings page as a GET after a form submission.
+fn show_settings<T: std::any::Any + Send + Sync>(value: T) -> Result<()> {
+    Err(rewrite("/settings", Body::empty())
+        .method(Method::GET)
+        .with(value)
+        .into())
 }
 
 /// A labelled, copyable URL row.
@@ -60,23 +74,23 @@ async fn endpoint_row(cx: &Cx, #[into] label: String, #[into] value: String) -> 
 
 #[page]
 async fn page(cx: &Cx) -> Result<impl View> {
-    render(cx, None, None).await
+    let created = try_context::<CreatedManagementToken>(cx).map(|token| token.0.clone());
+    let error = try_context::<ManagementTokenFormError>(cx).map(|error| error.0.clone());
+    render(cx, created, error).await
 }
 
 #[route(POST "/settings/management-tokens")]
 pub async fn create_management_token(
     cx: &Cx,
     Form(form): Form<CreateManagementTokenForm>,
-) -> Result<Html<String>> {
+) -> Result<()> {
     let app = context::<WebApp>(cx);
     let user = require_admin(cx, &app.store).await?;
     let name = form.name.trim();
     if name.is_empty() {
-        return render_html(
-            render(cx, None, Some("Token name is required.".to_string())).await?,
-            cx,
-        )
-        .await;
+        return show_settings(ManagementTokenFormError(
+            "Token name is required.".to_string(),
+        ));
     }
     let scopes = if form.read_only.is_some() {
         vec![SCOPE_READ.to_string()]
@@ -87,7 +101,7 @@ pub async fn create_management_token(
         0 => None,
         days => Some(OffsetDateTime::now_utc() + time::Duration::days(days.max(1))),
     };
-    let created = match app
+    match app
         .control
         .create_management_token(
             Actor::ui(Some(user.user_id)),
@@ -98,12 +112,9 @@ pub async fn create_management_token(
         )
         .await
     {
-        Ok(created) => created,
-        Err(error) => {
-            return render_html(render(cx, None, Some(error.message)).await?, cx).await;
-        }
-    };
-    render_html(render(cx, Some(created.plaintext), None).await?, cx).await
+        Ok(created) => show_settings(CreatedManagementToken(created.plaintext)),
+        Err(error) => show_settings(ManagementTokenFormError(error.message)),
+    }
 }
 
 #[route(POST "/settings/management-tokens/revoke")]
@@ -116,7 +127,7 @@ pub async fn revoke_management_token(
     app.control
         .revoke_management_token(Actor::ui(Some(user.user_id)), form.id)
         .await
-        .map_err(|error| page_error(&error.message))?;
+        .map_err(manage_error)?;
     Err(see_other("/settings").into())
 }
 
@@ -146,8 +157,13 @@ async fn render(cx: &Cx, created: Option<String>, error: Option<String>) -> Resu
         .await
         .map_err(oops)?;
     let now = OffsetDateTime::now_utc();
+    let mut headers = HeaderMap::new();
+    if created.is_some() {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
 
     Ok(view! {
+        (headers)
         page_header(
             title: "Settings",
             description: "Runtime configuration. Secrets are never rendered."

@@ -17,7 +17,7 @@ use crate::ui::components::{
     table_cell, table_head, table_header, table_row,
 };
 use crate::ui::icons::feather;
-use crate::ui::{WebApp, page_error, relative};
+use crate::ui::{WebApp, manage_error, page_error, relative};
 
 #[derive(Debug, Deserialize)]
 pub struct ProviderForm {
@@ -274,7 +274,7 @@ pub async fn create(cx: &Cx, Form(form): Form<ProviderForm>) -> Result<()> {
             },
         )
         .await
-        .map_err(|error| page_error(&error.message))?;
+        .map_err(manage_error)?;
     Err(see_other("/providers").into())
 }
 
@@ -293,6 +293,6 @@ pub async fn toggle(cx: &Cx, Form(form): Form<ToggleForm>) -> Result<()> {
             },
         )
         .await
-        .map_err(|error| page_error(&error.message))?;
+        .map_err(manage_error)?;
     Err(see_other("/providers").into())
 }
