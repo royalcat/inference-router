@@ -7,22 +7,29 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::live::LiveRequests;
 use crate::store::{RequestLogRecord, Store, UsageRecord};
 
-/// Writes request logs and hourly usage buckets to the selected database.
+/// Writes request logs and hourly usage buckets to the selected database and
+/// keeps the in-memory live request registry current.
 #[derive(Clone)]
 pub struct DbObserver {
     store: Arc<dyn Store>,
+    live: Arc<LiveRequests>,
 }
 
 impl DbObserver {
-    pub fn new(store: Arc<dyn Store>) -> Self {
-        Self { store }
+    pub fn new(store: Arc<dyn Store>, live: Arc<LiveRequests>) -> Self {
+        Self { store, live }
     }
 }
 
 #[async_trait]
 impl ApiObserver for DbObserver {
+    async fn on_start(&self, context: &CallContext, operation: &str, model: &str) {
+        self.live.start(context, operation, model);
+    }
+
     async fn on_finish(&self, context: &CallContext, outcome: CallOutcome) {
         let Some(principal) = &context.principal else {
             return;
@@ -97,6 +104,10 @@ impl ApiObserver for DbObserver {
                 tracing::error!(%error, "could not write request log");
             }
         }
+
+        // Remove the live row after the log write, so the page's refreshed
+        // snapshot already contains the finished request.
+        self.live.finish(&context.request_id);
 
         let record = UsageRecord {
             token_id,

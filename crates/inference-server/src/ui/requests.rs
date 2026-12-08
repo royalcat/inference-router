@@ -1,12 +1,15 @@
 //! Request log explorer.
 
+use tokio::sync::broadcast;
 use topcoat::Result;
 use topcoat::context::{Cx, context};
 use topcoat::router::error::not_found;
 use topcoat::router::{page, path_param};
-use topcoat::view::{View, attributes, component, view};
+use topcoat::runtime::{connected, connected_untracked};
+use topcoat::view::{View, attributes, component, emit, live, view};
 use uuid::Uuid;
 
+use crate::live::LiveRequest;
 use crate::sessions::{oops, require};
 use crate::store::{RequestLogDetail, RequestLogRow};
 use crate::ui::WebApp;
@@ -24,12 +27,49 @@ path_param!(request_id: Uuid else not_found);
 async fn page(cx: &Cx) -> Result<impl View> {
     let app = context::<WebApp>(cx);
     let user = require(cx, &app.store).await?;
-    let logs: Vec<RequestLogRow> = app
-        .store
-        .request_logs(user.user_id, 200)
-        .await
-        .map_err(oops)?;
+    let user_id = user.user_id;
 
+    Ok(view! {
+        page_header(
+            title: "Requests",
+            description: "Live: running requests appear immediately and become their log row when they finish. Request bodies are captured only when a token uses body logging."
+        )
+
+        (live! {
+            let app = context::<WebApp>(cx);
+            let store = app.store.clone();
+            let live = app.live.clone();
+            // Subscribe before the first query so a start or finish between
+            // the query and the wait cannot be missed.
+            let mut changed = live.subscribe();
+            let mut logs = store.request_logs(user_id, 200).await.map_err(oops)?;
+            loop {
+                let active = live.snapshot(user_id);
+                let token = emit! {
+                    requests_section(logs: logs.clone(), active: active)
+                }?;
+                if !connected(cx) {
+                    break Ok(token);
+                }
+                match changed.recv().await {
+                    Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        logs = store.request_logs(user_id, 200).await.map_err(oops)?;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break Ok(token),
+                }
+            }
+        })
+    })
+}
+
+/// Stats and the request table, rendered both on the initial HTTP response and
+/// on every live update.
+#[component]
+async fn requests_section(
+    cx: &Cx,
+    logs: Vec<RequestLogRow>,
+    active: Vec<LiveRequest>,
+) -> Result<impl View> {
     let total = logs.len();
     let errors = logs.iter().filter(|log| log.status >= 400).count();
     let average_latency = if logs.is_empty() {
@@ -38,15 +78,11 @@ async fn page(cx: &Cx) -> Result<impl View> {
         logs.iter().map(|log| log.latency_ms as i64).sum::<i64>() / logs.len() as i64
     };
     let window_tokens: i64 = logs.iter().map(|log| log.total_tokens as i64).sum();
+    let live = connected_untracked(cx);
 
     Ok(view! {
-        page_header(
-            title: "Requests",
-            description: "Your most recent 200 requests. Request bodies are captured only when a token uses body logging."
-        )
-
         <div class="grid grid-cols-2 gap-4 xl:grid-cols-4">
-            stat_card(label: "Window", value: thousands(total as i64), icon: Some(feather::LIST), hint: "Your latest 200 requests")
+            stat_card(label: "Window", value: thousands(total as i64), icon: Some(feather::LIST), hint: "Your latest 200 finished requests")
             stat_card(
                 label: "Errors",
                 value: thousands(errors as i64),
@@ -58,17 +94,29 @@ async fn page(cx: &Cx) -> Result<impl View> {
         </div>
 
         <div class="mt-4">
-            if logs.is_empty() {
+            if logs.is_empty() && active.is_empty() {
                 empty_state(
                     icon: Some(feather::INBOX),
                     title: "No requests recorded yet",
-                    description: "Calls through /v1, /api/v1 and /api appear here as soon as they finish."
+                    description: "Calls through /v1, /api/v1 and /api appear here as soon as they start."
                 )
             } else {
                 card(
                     card_header(
-                        card_title("Recent activity")
-                        card_description("Newest first. Latency includes the upstream call.")
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                            card_title("Recent activity")
+                            <div class="flex flex-wrap items-center gap-2">
+                                if live {
+                                    badge(tone: BadgeTone::Success, "live")
+                                } else {
+                                    badge(tone: BadgeTone::Neutral, "connecting")
+                                }
+                                if !active.is_empty() {
+                                    badge(tone: BadgeTone::Info, (format!("{} running", active.len())))
+                                }
+                            </div>
+                        </div>
+                        card_description("Newest first. Running rows update in place when the request finishes.")
                     )
                     table(
                         table_header(
@@ -86,6 +134,45 @@ async fn page(cx: &Cx) -> Result<impl View> {
                             )
                         )
                         table_body(
+                            for request in &active {
+                                table_row(
+                                    attrs: attributes! { class="bg-foreground/[0.02]" },
+                                    table_cell(
+                                        attrs: attributes! { class="text-muted-foreground" },
+                                        (relative(request.started_at))
+                                    )
+                                    table_cell(
+                                        <span class="font-mono text-xs text-muted-foreground">
+                                            (request.token_prefix.clone().unwrap_or_else(|| "-".to_string()))
+                                        </span>
+                                    )
+                                    table_cell(<span class="font-mono text-xs">(request.model.clone())</span>)
+                                    table_cell(
+                                        attrs: attributes! { class="text-muted-foreground" },
+                                        (request.operation.clone())
+                                    )
+                                    table_cell(badge(tone: BadgeTone::Info, "running"))
+                                    table_cell(
+                                        attrs: attributes! { class="text-right tabular-nums text-muted-foreground" },
+                                        "-"
+                                    )
+                                    table_cell(
+                                        attrs: attributes! { class="text-right tabular-nums" },
+                                        <span class="inline-flex items-center justify-end gap-1.5">
+                                            <span class="size-1.5 animate-pulse rounded-full bg-foreground/40"></span>
+                                            <span data-elapsed-since=(request.started_unix_ms().to_string())>
+                                                (millis(request.elapsed_ms()))
+                                            </span>
+                                        </span>
+                                    )
+                                    table_cell(
+                                        attrs: attributes! { class="text-right tabular-nums text-muted-foreground" },
+                                        "-"
+                                    )
+                                    table_cell("")
+                                    table_cell("")
+                                )
+                            }
                             for log in logs {
                                 table_row(
                                     table_cell(attrs: attributes! { class="text-muted-foreground" }, (relative(log.created_at)))

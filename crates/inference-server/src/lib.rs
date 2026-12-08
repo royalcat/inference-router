@@ -10,6 +10,7 @@ pub mod cli;
 pub mod config;
 pub mod crypto;
 pub mod db;
+pub mod live;
 pub mod manage;
 pub mod mcp;
 pub mod observer;

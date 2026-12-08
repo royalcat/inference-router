@@ -60,8 +60,9 @@ Current implementation status:
 - Storage: Postgres and the in-process Turso engine, both behind `Store`.
 - UI: dashboard (scoped to the signed-in user), read-only model catalog,
   routing (providers, virtual models and deployments with create, edit, toggle
-  and delete), users, tokens, requests, batches, settings, login, bootstrap.
-  Create flows use native `<dialog>` modals.
+  and delete), users, tokens, requests (live table with in-flight rows),
+  batches, settings, login, bootstrap. Create flows use native `<dialog>`
+  modals.
 - Auth: OIDC authorization code + PKCE, sessions, one-time bootstrap links,
   hashed per-user API tokens.
 - Management API: admin-only JSON control plane at `/manage/v1`, authenticated
@@ -102,9 +103,10 @@ crates/inference-server/
   src/store/turso.rs     in-process Turso implementation
   migrations/postgres/      SQLx migrations
   migrations/turso/         SQLite/Turso schema
-  src/app.rs             ReloadableEngine, DbAuthenticator, build_api
+  src/app.rs             ReloadableEngine, DbAuthenticator, build_api(_with_live)
   src/batch.rs           Batches service + worker
   src/catalog_loader.rs  Store records -> router Catalog
+  src/live.rs            in-flight request registry for the live request log
   src/tokens.rs          token create/list/revoke/authenticate
   src/sessions.rs        Topcoat session helpers
   src/oidc.rs            OIDC discovery, PKCE, ID/access-token verification
@@ -159,11 +161,14 @@ docs/                    architecture, compatibility, ADRs
 - `InferenceService` is the shared execution path for HTTP handlers and batch
   workers. It owns timeout, observer calls, usage aggregation and response-body
   capture.
-- `ApiObserver` receives every finished request. The server writes request logs
-  and hourly usage buckets there. `log_mode` and `sample_rate` live in
+- `ApiObserver` receives `on_start` once a validated request is about to reach
+  the engine, and `on_finish` for every finished request. The server writes
+  request logs and hourly usage buckets in `on_finish` and tracks in-flight
+  requests in `live.rs` through `on_start`. `log_mode` and `sample_rate` live in
   `CallContext.attributes`. Authentication reads `log_mode` from `api_tokens` on
   every request, so token logging changes take effect immediately; `off` still
-  records usage buckets, and existing logs are never rewritten.
+  records usage buckets, skips the live row, and existing logs are never
+  rewritten.
 - Capabilities are filtered before policy. A video request only reaches a
   deployment that declares `video`; a tools request only reaches a deployment
   that declares `tools`.
@@ -470,6 +475,23 @@ canonical `ToolCall`s with synthesized IDs. A 200 response containing an
   metadata plus captured request/response bodies. Global request metadata stays
   available to admins through `GET /manage/v1/requests`. Do not add an
   admin-wide request browser to the UI without revisiting this rule.
+- The requests table is a Topcoat `live!` region: it emits the current snapshot
+  on the HTTP render, then re-renders over the runtime WebSocket after every
+  `LiveRequests` start/finish event. Running rows come from `LiveRequests`; the
+  finished rows are the same 200-row `request_logs` window. The elapsed timer is
+  client-side (`data-elapsed-since` in `layout.rs`), so no per-second server
+  render; the script replaces that element's text, so keep such elements empty
+  inside. `live.rs` drops tokens with `log_mode=off` and keeps the registry in
+  memory only, which is why live rows only reflect requests handled by this
+  process (the project is single-instance).
+- Live updates depend on `RuntimeLayer` in `ui::router_with_assets` and
+  `topcoat::runtime::script()` in the layout. Removing the script leaves
+  `/requests` as a static snapshot with a `connecting` badge; `RuntimeLayer`
+  must stay registered because the script panics without its `RuntimeSetup`.
+  `ApiObserver::on_start` fires after validation and before the engine call, so
+  authentication and protocol failures never appear as running rows; they still
+  show as finished errors when `on_finish` writes the log. Keep `on_start` cheap
+  because the service awaits it.
 - Management tokens are created on the Settings page or with
   `inference-server admin management-token create|list|revoke`. With Turso,
   stop the server before running a write CLI command (exclusive file lock).

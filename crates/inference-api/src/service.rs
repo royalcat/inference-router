@@ -59,10 +59,17 @@ pub struct CallOutcome {
 
 /// Host hook for request logs, metrics and per-token accounting.
 ///
-/// The service awaits this on non-streaming paths and spawns it when a stream
-/// ends so a slow database does not hold the response open.
+/// The service calls [`on_start`](Self::on_start) once a request passed
+/// validation and is about to reach the engine, then awaits
+/// [`on_finish`](Self::on_finish) on non-streaming paths or spawns it when a
+/// stream ends so a slow database does not hold the response open.
 #[async_trait]
 pub trait ApiObserver: Send + Sync {
+    /// Called when a request is about to run. Hosts use this to show in-flight
+    /// work; keep it quick because the service awaits it before the engine
+    /// call.
+    async fn on_start(&self, _context: &CallContext, _operation: &str, _model: &str) {}
+
     async fn on_finish(&self, context: &CallContext, outcome: CallOutcome);
 }
 
@@ -168,6 +175,7 @@ impl InferenceService {
         context: CallContext,
     ) -> Result<ChatStream, ApiError> {
         self.validate_chat(&request, &context)?;
+        self.observe_start("chat", &request.model, &context).await;
         self.with_timeout(self.engine.chat(request, context.clone()), &context)
             .await
     }
@@ -246,6 +254,7 @@ impl InferenceService {
                 "model {model} does not support embeddings"
             )));
         }
+        self.observe_start("embeddings", &model, &context).await;
         match self
             .with_timeout(self.engine.embeddings(request, context.clone()), &context)
             .await
@@ -296,6 +305,7 @@ impl InferenceService {
                 "model {model} does not support decisions"
             )));
         }
+        self.observe_start("decisions", &model, &context).await;
         match self
             .with_timeout(self.engine.decide(request, context.clone()), &context)
             .await
@@ -363,6 +373,12 @@ impl InferenceService {
             response_body: None,
         };
         self.observe(context, outcome).await;
+    }
+
+    async fn observe_start(&self, operation: &str, model: &str, context: &CallContext) {
+        if let Some(observer) = &self.observer {
+            observer.on_start(context, operation, model).await;
+        }
     }
 
     async fn observe(&self, context: &CallContext, outcome: CallOutcome) {

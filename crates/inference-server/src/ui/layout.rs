@@ -41,6 +41,7 @@ document.addEventListener('click',function(event){if(!(event.target instanceof E
 document.querySelectorAll('dialog[data-dialog-auto-open]').forEach(function(dialog){if(!dialog.open&&typeof dialog.showModal==='function'){dialog.showModal()}});
 (function(){var id=location.hash.slice(1);if(!id){return}var target=document.getElementById(id);if(!target){return}if(target.tagName==='DETAILS'){target.open=true}else if(target.tagName==='DIALOG'&&typeof target.showModal==='function'&&!target.open){target.showModal()}})();
 document.addEventListener('submit',function(event){var form=event.target;if(form&&form.matches&&form.matches('[data-confirm]')&&!window.confirm(form.getAttribute('data-confirm'))){event.preventDefault()}});
+(function(){function elapsed(ms){if(ms>=1000){return (ms/1000).toFixed(1)+'s'}return Math.max(0,Math.round(ms))+'ms'}function tick(){var now=Date.now();document.querySelectorAll('[data-elapsed-since]').forEach(function(el){var since=Number(el.getAttribute('data-elapsed-since'));if(isFinite(since)){el.textContent=elapsed(now-since)}})}tick();setInterval(tick,1000)})();
 "#;
 
 /// Archive-route favicon as an inline SVG data URI.

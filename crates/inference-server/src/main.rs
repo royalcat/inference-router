@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
-use inference_server::app::build_api_with_options;
+use inference_server::app::build_api_with_live;
 use inference_server::config::Config;
 use inference_server::crypto::MasterKey;
 use inference_server::db::Db;
+use inference_server::live::LiveRequests;
 use inference_server::manage::api::{ManageState, router as manage_router};
 use inference_server::manage::auth::ManageAuth;
 use inference_server::manage::service::ControlPlane;
@@ -68,11 +69,13 @@ async fn main() -> anyhow::Result<()> {
             "INFERENCE_FILES_MAX_BODY_BYTES is wider than the batch storage cap; larger uploads are read before being rejected"
         );
     }
-    let (api, engine, inference) = build_api_with_options(
+    let live = std::sync::Arc::new(LiveRequests::new());
+    let (api, engine, inference) = build_api_with_live(
         store.clone(),
         &master_key,
         limits,
         config.media_fetch_options(),
+        live.clone(),
     )
     .await?;
     inference_server::batch::spawn_worker(store.clone(), inference);
@@ -102,7 +105,15 @@ async fn main() -> anyhow::Result<()> {
             config: config.clone(),
         }));
     }
-    let web = WebApp::new(store, config.clone(), master_key, oidc, engine, control);
+    let web = WebApp::new(
+        store,
+        config.clone(),
+        master_key,
+        oidc,
+        engine,
+        control,
+        live,
+    );
     let app = ui::router(web, api, control_router);
     for route in app.routes() {
         tracing::debug!(path = route.path().as_str(), "registered route");

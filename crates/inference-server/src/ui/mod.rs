@@ -31,6 +31,7 @@ use topcoat::tailwind;
 use crate::app::ReloadableEngine;
 use crate::config::Config;
 use crate::crypto::MasterKey;
+use crate::live::LiveRequests;
 use crate::manage::service::ControlPlane;
 use crate::oidc::OidcClient;
 use crate::sessions::{SESSION_LIFETIME_DAYS, oops};
@@ -52,6 +53,7 @@ pub struct WebApp {
     pub oidc: Option<OidcClient>,
     pub engine: Arc<ReloadableEngine>,
     pub control: ControlPlane,
+    pub live: Arc<LiveRequests>,
 }
 
 impl WebApp {
@@ -62,6 +64,7 @@ impl WebApp {
         oidc: Option<OidcClient>,
         engine: Arc<ReloadableEngine>,
         control: ControlPlane,
+        live: Arc<LiveRequests>,
     ) -> Self {
         Self {
             store,
@@ -70,6 +73,7 @@ impl WebApp {
             oidc,
             engine,
             control,
+            live,
         }
     }
 

@@ -77,6 +77,7 @@ The application:
 - optional one-time bootstrap links for the first admin
 - per-user API tokens, scopes and model allowlists
 - request logging and hourly usage rollups
+- in-memory in-flight requests surfaced live on `/requests`
 - provider/model/deployment management
 - shared `ControlPlane` used by the UI, `/manage/v1` and `/mcp`
 - admin-only management API and management tokens

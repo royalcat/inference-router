@@ -4,12 +4,16 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use inference_server::app::build_api;
+use inference_api::service::Limits;
+use inference_router::client::media::MediaFetchOptions;
+use inference_server::app::{build_api, build_api_with_live};
 use inference_server::crypto::MasterKey;
+use inference_server::live::LiveRequests;
 use inference_server::store::turso::TursoStore;
 use inference_server::store::{DeploymentRecord, ModelRecord, ProviderRecord, Store, UserRecord};
 use inference_server::tokens::TokenStore;
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -59,8 +63,53 @@ async fn upstream() -> String {
     format!("http://{address}/v1")
 }
 
+/// An upstream whose chat handler reports when it was reached and waits for
+/// the test to release the response.
+async fn slow_upstream(started: Arc<Notify>, release: Arc<Notify>) -> String {
+    let app = axum::Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let started = started.clone();
+            let release = release.clone();
+            async move {
+                started.notify_one();
+                release.notified().await;
+                let chunk = json!({
+                    "id": "chatcmpl-upstream",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "upstream-model",
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": "pong"}, "finish_reason": null}]
+                });
+                let usage = json!({
+                    "id": "chatcmpl-upstream",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "upstream-model",
+                    "choices": [],
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+                });
+                let body = format!("data: {chunk}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    body,
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{address}/v1")
+}
+
 async fn seed(store: &Arc<dyn Store>) -> String {
-    let upstream = upstream().await;
+    seed_at(store, upstream().await).await
+}
+
+async fn seed_at(store: &Arc<dyn Store>, upstream: String) -> String {
     let user_id = Uuid::now_v7();
     store
         .insert_user(&UserRecord {
@@ -224,6 +273,67 @@ async fn turso_backend_serves_and_logs_requests() {
         .await
         .unwrap();
     assert!(other_usage.is_empty());
+    let logs = store.request_logs(user_id, 10).await.unwrap();
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].model, "turso-model");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn live_requests_track_running_and_finished_calls() {
+    let path = format!("/tmp/opencode/turso-live-{}.db", Uuid::now_v7().simple());
+    let _ = std::fs::remove_file(&path);
+    let store: Arc<dyn Store> = Arc::new(TursoStore::open(&path).await.unwrap());
+    store.migrate().await.unwrap();
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let upstream = slow_upstream(started.clone(), release.clone()).await;
+    let token = seed_at(&store, upstream).await;
+    let live = Arc::new(LiveRequests::new());
+    let (app, _engine, _inference) = build_api_with_live(
+        store.clone(),
+        &MasterKey::new([9u8; 32]),
+        Limits::default(),
+        MediaFetchOptions::default(),
+        live.clone(),
+    )
+    .await
+    .unwrap();
+    let user_id = store.list_users().await.unwrap()[0].id;
+
+    let request = tokio::spawn(async move {
+        app.oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from(
+                    json!({
+                        "model": "turso-model",
+                        "messages": [{"role": "user", "content": "ping"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    });
+
+    started.notified().await;
+    let running = live.snapshot(user_id);
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0].model, "turso-model");
+    assert_eq!(running[0].operation, "chat");
+    assert!(live.snapshot(Uuid::now_v7()).is_empty());
+
+    release.notify_one();
+    let response = request.await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert!(live.snapshot(user_id).is_empty());
     let logs = store.request_logs(user_id, 10).await.unwrap();
     assert_eq!(logs.len(), 1);
     assert_eq!(logs[0].model, "turso-model");

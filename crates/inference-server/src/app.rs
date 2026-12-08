@@ -18,6 +18,7 @@ use tower_http::trace::TraceLayer;
 use crate::batch::Batches;
 use crate::catalog_loader::load_catalog;
 use crate::crypto::MasterKey;
+use crate::live::LiveRequests;
 use crate::observer::DbObserver;
 use crate::store::Store;
 use crate::tokens::TokenStore;
@@ -153,11 +154,30 @@ pub async fn build_api_with_options(
     limits: Limits,
     media: MediaFetchOptions,
 ) -> Result<(Router, Arc<ReloadableEngine>, InferenceService), ApiError> {
+    build_api_with_live(
+        store,
+        master_key,
+        limits,
+        media,
+        Arc::new(LiveRequests::new()),
+    )
+    .await
+}
+
+/// Build the inference API router with a shared live-request registry, so the
+/// web UI can show requests while they run.
+pub async fn build_api_with_live(
+    store: Arc<dyn Store>,
+    master_key: &MasterKey,
+    limits: Limits,
+    media: MediaFetchOptions,
+    live: Arc<LiveRequests>,
+) -> Result<(Router, Arc<ReloadableEngine>, InferenceService), ApiError> {
     let engine =
         ReloadableEngine::load_with_media(store.clone(), master_key.clone(), media).await?;
     let service = InferenceService::new(engine.clone() as Arc<dyn Engine>)
         .with_limits(limits)
-        .with_observer(Arc::new(DbObserver::new(store.clone())));
+        .with_observer(Arc::new(DbObserver::new(store.clone(), live)));
     let state = ApiState::new(service.clone())
         .with_authenticator(Arc::new(DbAuthenticator::new(store.clone())))
         .with_batches(Arc::new(Batches::new(store)));
