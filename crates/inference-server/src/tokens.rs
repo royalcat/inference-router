@@ -17,6 +17,9 @@ pub const LOG_MODE_OFF: &str = "off";
 pub const LOG_MODE_METADATA: &str = "metadata";
 pub const LOG_MODE_BODIES: &str = "bodies";
 
+/// How long a revoked inference API token stays visible in token lists.
+pub const REVOKED_TOKEN_VISIBILITY_HOURS: i64 = 12;
+
 pub type TokenRecord = ApiTokenRecord;
 
 #[derive(Debug, Clone)]
@@ -135,6 +138,21 @@ impl TokenStore {
         self.store.list_tokens(user_id).await.map_err(store_error)
     }
 
+    /// List tokens visible at the current time, hiding tokens revoked at least
+    /// `REVOKED_TOKEN_VISIBILITY_HOURS` ago unless `include_older_revoked` is set.
+    pub async fn list_visible(
+        &self,
+        user_id: Uuid,
+        include_older_revoked: bool,
+    ) -> Result<Vec<TokenRecord>, ApiError> {
+        let now = OffsetDateTime::now_utc();
+        Ok(visible_tokens(
+            self.list(user_id).await?,
+            now,
+            include_older_revoked,
+        ))
+    }
+
     pub async fn revoke(&self, user_id: Uuid, token_id: Uuid) -> Result<(), ApiError> {
         self.store
             .revoke_token(user_id, token_id)
@@ -179,6 +197,33 @@ pub fn token_prefix(token: &str) -> String {
     format!("sk-ir-{visible}")
 }
 
+/// Whether a token belongs in a token list at `now`.
+///
+/// Revoked tokens stay visible for [`REVOKED_TOKEN_VISIBILITY_HOURS`]. Expired
+/// but unrevoked tokens stay visible regardless of expiry; expiry is separate
+/// from revocation. `include_older_revoked` bypasses the window.
+pub fn is_token_visible(
+    token: &TokenRecord,
+    now: OffsetDateTime,
+    include_older_revoked: bool,
+) -> bool {
+    include_older_revoked
+        || token.revoked_at.is_none_or(|revoked_at| {
+            revoked_at > now - time::Duration::hours(REVOKED_TOKEN_VISIBILITY_HOURS)
+        })
+}
+
+fn visible_tokens(
+    tokens: Vec<TokenRecord>,
+    now: OffsetDateTime,
+    include_older_revoked: bool,
+) -> Vec<TokenRecord> {
+    tokens
+        .into_iter()
+        .filter(|token| is_token_visible(token, now, include_older_revoked))
+        .collect()
+}
+
 fn validate_log_mode(mode: &str) -> Result<(), ApiError> {
     if matches!(mode, LOG_MODE_OFF | LOG_MODE_METADATA | LOG_MODE_BODIES) {
         Ok(())
@@ -208,4 +253,107 @@ fn api_key_token(headers: &HeaderMap) -> Option<&str> {
 
 fn store_error(error: StoreError) -> ApiError {
     ApiError::internal(format!("database error: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn now() -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap()
+    }
+
+    fn token(
+        revoked_at: Option<OffsetDateTime>,
+        expires_at: Option<OffsetDateTime>,
+    ) -> TokenRecord {
+        TokenRecord {
+            id: Uuid::nil(),
+            user_id: Uuid::nil(),
+            name: "test".to_string(),
+            prefix: "sk-ir-test".to_string(),
+            scopes: vec!["*".to_string()],
+            allowed_models: None,
+            log_mode: LOG_MODE_METADATA.to_string(),
+            sample_rate: 1.0,
+            expires_at,
+            last_used_at: None,
+            created_at: now(),
+            revoked_at,
+        }
+    }
+
+    #[test]
+    fn recent_revocation_is_visible() {
+        let token = token(Some(now() - time::Duration::hours(1)), None);
+        assert!(is_token_visible(&token, now(), false));
+    }
+
+    #[test]
+    fn eleven_hours_fifty_nine_minutes_is_visible() {
+        let revoked_at = now() - time::Duration::hours(11) - time::Duration::minutes(59);
+        assert!(is_token_visible(
+            &token(Some(revoked_at), None),
+            now(),
+            false
+        ));
+    }
+
+    #[test]
+    fn exactly_twelve_hours_is_hidden() {
+        let token = token(Some(now() - time::Duration::hours(12)), None);
+        assert!(!is_token_visible(&token, now(), false));
+    }
+
+    #[test]
+    fn older_revocation_is_hidden() {
+        let token = token(Some(now() - time::Duration::hours(13)), None);
+        assert!(!is_token_visible(&token, now(), false));
+    }
+
+    #[test]
+    fn future_revocation_is_visible() {
+        let token = token(Some(now() + time::Duration::hours(1)), None);
+        assert!(is_token_visible(&token, now(), false));
+    }
+
+    #[test]
+    fn include_older_revoked_bypasses_window() {
+        let token = token(Some(now() - time::Duration::hours(13)), None);
+        assert!(is_token_visible(&token, now(), true));
+    }
+
+    #[test]
+    fn never_revoked_is_visible() {
+        assert!(is_token_visible(&token(None, None), now(), false));
+    }
+
+    #[test]
+    fn expired_unrevoked_is_visible() {
+        let token = token(None, Some(now() - time::Duration::hours(1)));
+        assert!(is_token_visible(&token, now(), false));
+    }
+
+    #[test]
+    fn visible_tokens_filters_older_revocations() {
+        let mut recent = token(Some(now() - time::Duration::hours(1)), None);
+        recent.name = "recent".to_string();
+        let mut old = token(Some(now() - time::Duration::hours(13)), None);
+        old.name = "old".to_string();
+
+        let visible = visible_tokens(vec![recent, old], now(), false);
+
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].name, "recent");
+    }
+
+    #[test]
+    fn visible_tokens_can_include_older_revocations() {
+        let recent = token(Some(now() - time::Duration::hours(1)), None);
+        let old = token(Some(now() - time::Duration::hours(13)), None);
+
+        let visible = visible_tokens(vec![recent, old], now(), true);
+
+        assert_eq!(visible.len(), 2);
+    }
 }

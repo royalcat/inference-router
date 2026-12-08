@@ -573,7 +573,7 @@ impl RouterHandler {
 
     #[tool(
         name = "list_api_tokens",
-        description = "List inference API tokens for a user. Plaintext is never returned.",
+        description = "List inference API tokens for a user. Plaintext is never returned; tokens revoked 12 hours ago or earlier are omitted.",
         annotations(read_only_hint = true)
     )]
     async fn list_api_tokens(

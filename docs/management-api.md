@@ -42,6 +42,10 @@ All paths are relative to `/manage/v1`.
 `bodies`); the change applies to subsequent requests and leaves existing logs
 in place.
 
+`GET /tokens` and the MCP `list_api_tokens` tool omit inference tokens revoked
+12 hours ago or earlier. The records and their usage history remain stored; the
+`/tokens` page offers a "Show revoked" toggle for the user-facing view.
+
 Model ids may contain `/`; percent-encode the id (`rocket%2Fgemma`) or use the
 wildcard path as-is. List endpoints accept `limit` and `offset` (maximum 200).
 

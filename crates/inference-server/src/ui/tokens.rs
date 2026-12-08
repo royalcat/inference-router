@@ -9,16 +9,18 @@ use topcoat::context::{Cx, context, try_context};
 use topcoat::icon;
 use topcoat::router::content::Form;
 use topcoat::router::error::{rewrite, see_other};
-use topcoat::router::{Body, HeaderMap, HeaderValue, Method, header, page, route};
+use topcoat::router::{Body, HeaderMap, HeaderValue, Method, header, page, query_params, route};
 use topcoat::view::{View, attributes, component, view};
 
 use crate::manage::service::Actor;
 use crate::sessions::{oops, require};
-use crate::tokens::{LOG_MODE_BODIES, LOG_MODE_METADATA, LOG_MODE_OFF, TokenRecord, TokenStore};
+use crate::tokens::{
+    LOG_MODE_BODIES, LOG_MODE_METADATA, LOG_MODE_OFF, TokenRecord, TokenStore, is_token_visible,
+};
 use crate::ui::components::{
-    BadgeTone, ButtonSize, ButtonVariant, badge, button, card, card_content, card_description,
-    card_header, card_title, modal, page_header, run_status_tone, stat_card, table, table_body,
-    table_cell, table_head, table_header, table_row,
+    BadgeTone, ButtonSize, ButtonVariant, badge, button, button_variants, card, card_content,
+    card_description, card_header, card_title, modal, page_header, run_status_tone, stat_card,
+    table, table_body, table_cell, table_head, table_header, table_row,
 };
 use crate::ui::icons::feather;
 use crate::ui::{WebApp, compact, manage_error, money, relative, thousands};
@@ -50,6 +52,11 @@ pub struct RevokeTokenForm {
 pub struct LoggingForm {
     id: uuid::Uuid,
     log_mode: String,
+}
+
+#[query_params]
+struct TokensPageQuery {
+    show_revoked: Option<bool>,
 }
 
 /// One-time plaintext token carried from the create route to this page.
@@ -116,7 +123,11 @@ fn log_mode_tone(log_mode: &str) -> BadgeTone {
 async fn page(cx: &Cx) -> Result<impl View> {
     let created = try_context::<CreatedToken>(cx).map(|token| token.0.clone());
     let error = try_context::<TokenFormError>(cx).map(|error| error.0.clone());
-    render(cx, created, error).await
+    let show_revoked = query_params::<TokensPageQuery>(cx)
+        .ok()
+        .and_then(|query| query.show_revoked)
+        .unwrap_or(false);
+    render(cx, created, error, show_revoked).await
 }
 
 #[route(POST "/tokens")]
@@ -194,7 +205,12 @@ pub async fn revoke(cx: &Cx, Form(form): Form<RevokeTokenForm>) -> Result<()> {
     Err(see_other("/tokens").into())
 }
 
-async fn render(cx: &Cx, created: Option<String>, error: Option<String>) -> Result<impl View> {
+async fn render(
+    cx: &Cx,
+    created: Option<String>,
+    error: Option<String>,
+    show_revoked: bool,
+) -> Result<impl View> {
     let app = context::<WebApp>(cx);
     let user = require(cx, &app.store).await?;
     let tokens = TokenStore::new(app.store.clone())
@@ -232,6 +248,25 @@ async fn render(cx: &Cx, created: Option<String>, error: Option<String>) -> Resu
     let requests: i64 = tokens.iter().map(|token| token.requests).sum();
     let total_tokens: i64 = tokens.iter().map(|token| token.tokens).sum();
     let cost: f64 = tokens.iter().map(|token| token.cost).sum();
+    let hidden_revoked = tokens
+        .iter()
+        .filter(|token| !is_token_visible(&token.record, now, false))
+        .count();
+    let had_tokens = !tokens.is_empty();
+    let visible_tokens: Vec<TokenRow> = tokens
+        .into_iter()
+        .filter(|token| is_token_visible(&token.record, now, show_revoked))
+        .collect();
+    let toggle_href = if show_revoked {
+        "/tokens"
+    } else {
+        "/tokens?show_revoked=true"
+    };
+    let toggle_label = if show_revoked {
+        "Hide revoked"
+    } else {
+        "Show revoked"
+    };
     let mut headers = HeaderMap::new();
     if created.is_some() {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -242,12 +277,22 @@ async fn render(cx: &Cx, created: Option<String>, error: Option<String>) -> Resu
         page_header(
             title: "API tokens",
             description: "Tokens authenticate the inference API. Each token has its own logging policy and usage.",
-            button(
-                variant: ButtonVariant::Primary,
-                size: ButtonSize::Sm,
-                attrs: attributes! { type="button" data-open="create-token" },
-                "Create token"
-            )
+            <div class="flex flex-wrap items-center gap-2">
+                if hidden_revoked > 0 || show_revoked {
+                    <a
+                        class=(button_variants(ButtonVariant::Outline, ButtonSize::Sm))
+                        href=(toggle_href)
+                    >
+                        (toggle_label)
+                    </a>
+                }
+                button(
+                    variant: ButtonVariant::Primary,
+                    size: ButtonSize::Sm,
+                    attrs: attributes! { type="button" data-open="create-token" },
+                    "Create token"
+                )
+            </div>
         )
 
         if let Some(created) = created {
@@ -289,10 +334,16 @@ async fn render(cx: &Cx, created: Option<String>, error: Option<String>) -> Resu
                     card_title("Tokens")
                     card_description("Prefixes identify a token; the secret is only shown when it is created.")
                 )
-                if tokens.is_empty() {
+                if !had_tokens {
                     card_content(
                         <p class="py-6 text-center text-sm text-muted-foreground">
                             "No tokens yet. Create one above."
+                        </p>
+                    )
+                } else if visible_tokens.is_empty() {
+                    card_content(
+                        <p class="py-6 text-center text-sm text-muted-foreground">
+                            "No tokens match the current filter."
                         </p>
                     )
                 } else {
@@ -308,7 +359,7 @@ async fn render(cx: &Cx, created: Option<String>, error: Option<String>) -> Resu
                             )
                         )
                         table_body(
-                            for token in tokens {
+                            for token in visible_tokens {
                                 table_row(
                                     attrs: attributes! { id=(format!("token-{}", token.record.id)) },
                                     table_cell(

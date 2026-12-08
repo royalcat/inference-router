@@ -603,7 +603,7 @@ impl ControlPlane {
         &self,
         user_id: Uuid,
     ) -> Result<Vec<crate::store::ApiTokenRecord>, ManageError> {
-        Ok(self.tokens.list(user_id).await?)
+        Ok(self.tokens.list_visible(user_id, false).await?)
     }
 
     #[allow(clippy::too_many_arguments)]

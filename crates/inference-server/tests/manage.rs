@@ -11,7 +11,7 @@ use inference_server::manage::service::ControlPlane;
 use inference_server::manage::tokens::{ManagementTokenStore, SCOPE_READ};
 use inference_server::mcp::{McpState, router as mcp_router};
 use inference_server::store::postgres::PostgresStore;
-use inference_server::store::{Store, UserRecord};
+use inference_server::store::{ApiTokenRecord, Store, UserRecord};
 use inference_server::tokens::TokenStore;
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -497,6 +497,112 @@ async fn revoked_token_is_rejected() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn token_lists_hide_old_revocations() {
+    let f = fixture().await;
+    let tokens = TokenStore::new(f.store.clone());
+    let recent = tokens
+        .create(
+            f.admin_id,
+            "recent-revoked",
+            vec!["*".to_string()],
+            None,
+            "metadata",
+            1.0,
+            None,
+        )
+        .await
+        .unwrap();
+    tokens.revoke(f.admin_id, recent.record.id).await.unwrap();
+
+    let now = OffsetDateTime::now_utc();
+    let old = ApiTokenRecord {
+        id: Uuid::now_v7(),
+        user_id: f.admin_id,
+        name: "old-revoked".to_string(),
+        prefix: "sk-ir-oldrevok".to_string(),
+        scopes: vec!["*".to_string()],
+        allowed_models: None,
+        log_mode: "metadata".to_string(),
+        sample_rate: 1.0,
+        expires_at: None,
+        last_used_at: None,
+        created_at: now - time::Duration::hours(30),
+        revoked_at: Some(now - time::Duration::hours(13)),
+    };
+    f.store
+        .insert_token(&old, b"old-revoked-hash")
+        .await
+        .unwrap();
+
+    let response = f
+        .app
+        .clone()
+        .oneshot(auth_request(
+            "GET",
+            "/manage/v1/tokens",
+            &f.admin_token,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    let names: Vec<&str> = body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|token| token["name"].as_str())
+        .collect();
+    assert!(names.contains(&"recent-revoked"), "{names:?}");
+    assert!(!names.contains(&"old-revoked"), "{names:?}");
+
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": 41,
+        "method": "tools/call",
+        "params": {
+            "name": "list_api_tokens",
+            "arguments": {},
+            "_meta": {
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
+                "io.modelcontextprotocol/clientCapabilities": {}
+            }
+        }
+    });
+    let response = f
+        .mcp
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header(header::ACCEPT, "application/json, text/event-stream")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("host", "localhost")
+                .header("mcp-protocol-version", "2026-07-28")
+                .header("mcp-method", "tools/call")
+                .header("mcp-name", "list_api_tokens")
+                .header(header::AUTHORIZATION, format!("Bearer {}", f.admin_token))
+                .body(Body::from(call.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let text = String::from_utf8(
+        to_bytes(response.into_body(), 10 * 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(text.contains("recent-revoked"), "{text}");
+    assert!(!text.contains("old-revoked"), "{text}");
 }
 
 #[tokio::test]
