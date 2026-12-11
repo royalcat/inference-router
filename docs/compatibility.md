@@ -27,8 +27,8 @@ one-time fixes over compatibility code. See
 | Tools | Chat/messages | Done | Request/response mapping; streaming tool calls basic |
 | OpenAI Responses | `/v1/responses` | Not implemented | Future |
 | OpenAI audio/images | — | Not implemented | Out of scope |
-| Native Ollama server | `/api/version`, `/api/tags`, `/api/show`, `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings` | Done | NDJSON streaming; `raw`, `context` and metrics when the engine supplies them; same API-token auth |
-| Ollama upstream provider | `ProviderKind::Ollama` | Done | `/api/chat`, `/api/embed`, `/api/tags`; images base64 only; final metrics preserved |
+| Native Ollama server | `/api/version`, `/api/tags`, `/api/show`, `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings` | Done | NDJSON streaming; `raw`, `num_ctx`, `context` and metrics when the engine supplies them; same API-token auth |
+| Ollama upstream provider | `ProviderKind::Ollama` | Done | `/api/chat`, `/api/embed`, `/api/tags`; images base64 only; `options.num_ctx` forwarded; final metrics preserved |
 | Provider media inlining | `providers.inline_media` | Done | Opt-in URL-to-base64 conversion for chat, embeddings and decisions; `file_id` via the provider files API |
 | Ollama management | `pull`, `create`, `delete`, `push`, `blobs` | Not implemented | 501 by design |
 | Management API | `/manage/v1/*` | Done | Admin-only; OIDC access token or `sk-mg-` token |
@@ -40,7 +40,8 @@ one-time fixes over compatibility code. See
 
 - Ollama `context` and timing metrics are only returned when the engine reports
   them; the gateway does not fabricate them. `template` and `suffix` are still
-  accepted and ignored.
+  accepted and ignored. `options.num_ctx` is forwarded only to native Ollama
+  deployments; providers whose API does not define it ignore it.
 - Streaming request body logs reconstruct text only; tool-call and reasoning
   deltas are not reassembled.
 - Anthropic `stop_sequence` is not carried in the canonical response.

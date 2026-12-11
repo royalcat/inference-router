@@ -68,7 +68,7 @@ there is one listener and one auth boundary.
   providers, virtual models, deployments, request logs, hourly usage buckets,
   audit log.
 - Ollama upstream provider kind with native `/api/chat`, `/api/embed` and
-  `/api/tags` discovery.
+  `/api/tags` discovery; `options.num_ctx` is forwarded.
 - Per-token logging modes: `off`, `metadata`, `bodies` (data URLs and long
   strings are redacted).
 - Per-token requests/tokens/cost columns and a dashboard scoped to the signed-in

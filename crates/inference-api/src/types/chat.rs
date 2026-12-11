@@ -364,6 +364,12 @@ pub struct ChatRequest {
     pub service_tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<bool>,
+    /// Native Ollama `options.num_ctx`: the runtime context window in tokens.
+    /// Set by the Ollama dialect and honored by engines that can size a context
+    /// window. This is an internal hint: it is never serialized or forwarded to
+    /// providers whose API does not define `num_ctx`.
+    #[serde(skip)]
+    pub num_ctx: Option<u32>,
     /// The prompt is already fully templated and engines must not apply a chat
     /// template. Set by the native Ollama `/api/generate` dialect from `raw`.
     /// This is an internal hint: it is never serialized or forwarded upstream.

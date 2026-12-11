@@ -203,10 +203,13 @@ impl ProviderClient for OllamaClient {
         _context: CallContext,
     ) -> Result<EmbeddingResponse, ApiError> {
         let input = embedding_input(&request.input)?;
-        let body = json!({
+        let mut body = json!({
             "model": upstream_model,
             "input": input,
         });
+        if let Some(value) = request.num_ctx {
+            body["options"] = json!({ "num_ctx": value });
+        }
         let url = self.url("api/embed");
         let response = self
             .request(reqwest::Method::POST, &url)
@@ -456,6 +459,9 @@ fn sampling_options(request: &ChatRequest) -> Option<Map<String, Value>> {
     }
     if let Some(value) = request.output_limit() {
         options.insert("num_predict".to_string(), json!(value));
+    }
+    if let Some(value) = request.num_ctx {
+        options.insert("num_ctx".to_string(), json!(value));
     }
     if let Some(stop) = &request.stop {
         options.insert(

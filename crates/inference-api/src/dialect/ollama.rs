@@ -9,9 +9,10 @@
 //!
 //! - `message.images` (raw base64) becomes data-URL image parts, with the MIME
 //!   type sniffed from the payload; data URLs already present are kept.
-//! - `options` carries the sampling fields that have a canonical equivalent.
-//!   Other options (context size, repeat penalty, GPU placement) are accepted
-//!   and ignored.
+//! - `options` carries the sampling fields that have a canonical equivalent and
+//!   `num_ctx`, which becomes [`ChatRequest::num_ctx`] or
+//!   [`EmbeddingRequest::num_ctx`] for engines that can size a context window.
+//!   Other options (repeat penalty, GPU placement) are accepted and ignored.
 //! - `format: "json"` becomes an OpenAI `json_object` response format. A JSON
 //!   schema object becomes a `json_schema` response format.
 //! - `raw` becomes [`ChatRequest::raw_prompt`]; the engine must not apply its
@@ -170,6 +171,8 @@ struct Options {
     #[serde(default)]
     top_k: Option<u32>,
     #[serde(default)]
+    num_ctx: Option<i64>,
+    #[serde(default)]
     num_predict: Option<i64>,
     #[serde(default)]
     stop: Option<StopSequences>,
@@ -196,7 +199,8 @@ pub fn decode_chat_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
     Ok(ChatRequest {
         model: raw.model,
         messages: decode_messages(raw.messages)?,
-        max_tokens: num_predict(options.num_predict),
+        max_tokens: positive_u32(options.num_predict),
+        num_ctx: positive_u32(options.num_ctx),
         temperature: options.temperature,
         top_p: options.top_p,
         top_k: options.top_k,
@@ -258,7 +262,8 @@ pub fn decode_generate_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
     Ok(ChatRequest {
         model: raw.model,
         messages,
-        max_tokens: num_predict(options.num_predict),
+        max_tokens: positive_u32(options.num_predict),
+        num_ctx: positive_u32(options.num_ctx),
         temperature: options.temperature,
         top_p: options.top_p,
         top_k: options.top_k,
@@ -276,10 +281,11 @@ pub fn decode_generate_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
 /// Decode an Ollama `/api/embed` body into the canonical embeddings request.
 pub fn decode_embed_request(body: &[u8]) -> Result<EmbeddingRequest, ApiError> {
     let raw: EmbedBody = decode_json(body)?;
-    let _ = (raw.truncate, raw.options);
+    let _ = raw.truncate;
     Ok(EmbeddingRequest {
         model: raw.model,
         input: raw.input,
+        num_ctx: positive_u32(raw.options.unwrap_or_default().num_ctx),
         ..EmbeddingRequest::default()
     })
 }
@@ -287,10 +293,10 @@ pub fn decode_embed_request(body: &[u8]) -> Result<EmbeddingRequest, ApiError> {
 /// Decode the legacy `/api/embeddings` body into the canonical request.
 pub fn decode_legacy_embedding_request(body: &[u8]) -> Result<EmbeddingRequest, ApiError> {
     let raw: LegacyEmbedBody = decode_json(body)?;
-    let _ = raw.options;
     Ok(EmbeddingRequest {
         model: raw.model,
         input: EmbeddingInput::Text(raw.prompt),
+        num_ctx: positive_u32(raw.options.unwrap_or_default().num_ctx),
         ..EmbeddingRequest::default()
     })
 }
@@ -311,7 +317,7 @@ fn decode_json<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, ApiError>
         .map_err(|error| ApiError::invalid_request(format!("invalid JSON body: {error}")))
 }
 
-fn num_predict(value: Option<i64>) -> Option<u32> {
+fn positive_u32(value: Option<i64>) -> Option<u32> {
     value
         .and_then(|value| u32::try_from(value).ok())
         .filter(|value| *value > 0)
@@ -1219,6 +1225,56 @@ mod tests {
             assert_eq!(error.status, 400);
             assert!(error.message.contains("raw mode"));
         }
+    }
+
+    #[test]
+    fn options_num_ctx_is_carried_for_chat_generate_and_embeddings() {
+        let chat =
+            decode_chat_request(br#"{"model":"m","messages":[],"options":{"num_ctx":8192}}"#)
+                .unwrap();
+        assert_eq!(chat.num_ctx, Some(8192));
+
+        let generate =
+            decode_generate_request(br#"{"model":"m","prompt":"hi","options":{"num_ctx":4096}}"#)
+                .unwrap();
+        assert_eq!(generate.num_ctx, Some(4096));
+
+        let embed =
+            decode_embed_request(br#"{"model":"m","input":"hi","options":{"num_ctx":2048}}"#)
+                .unwrap();
+        assert_eq!(embed.num_ctx, Some(2048));
+
+        let legacy = decode_legacy_embedding_request(
+            br#"{"model":"m","prompt":"hi","options":{"num_ctx":1024}}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.num_ctx, Some(1024));
+    }
+
+    #[test]
+    fn non_positive_num_ctx_is_ignored() {
+        for value in ["0", "-1"] {
+            let body = format!(r#"{{"model":"m","messages":[],"options":{{"num_ctx":{value}}}}}"#);
+            let request = decode_chat_request(body.as_bytes()).unwrap();
+            assert_eq!(request.num_ctx, None);
+        }
+    }
+
+    #[test]
+    fn num_ctx_is_not_serialized() {
+        let request = ChatRequest {
+            num_ctx: Some(8192),
+            ..ChatRequest::default()
+        };
+        let value = serde_json::to_value(&request).unwrap();
+        assert!(value.get("num_ctx").is_none());
+
+        let request = EmbeddingRequest {
+            num_ctx: Some(8192),
+            ..EmbeddingRequest::default()
+        };
+        let value = serde_json::to_value(&request).unwrap();
+        assert!(value.get("num_ctx").is_none());
     }
 
     #[test]

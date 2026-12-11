@@ -15,6 +15,11 @@ pub struct EmbeddingRequest {
     pub encoding_format: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    /// Native Ollama `options.num_ctx`: the context window used when embedding
+    /// input is truncated. This is an internal hint: it is never serialized or
+    /// forwarded to providers whose API does not define `num_ctx`.
+    #[serde(skip)]
+    pub num_ctx: Option<u32>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }

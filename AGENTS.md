@@ -169,6 +169,11 @@ docs/                    architecture, compatibility, ADRs
 - `ChatRequest.raw_prompt` is an internal, non-serialized hint set by the native
   Ollama `raw` field. Engines must skip their chat template when it is true; do
   not forward it to upstream providers.
+- `ChatRequest.num_ctx` and `EmbeddingRequest.num_ctx` are internal,
+  non-serialized hints set by native Ollama `options.num_ctx`. The Ollama
+  upstream client forwards them as `options.num_ctx`; providers whose API does
+  not define `num_ctx` ignore them. Do not serialize or forward them to
+  OpenAI-compatible upstreams.
 - `ChatEvent::Metadata` carries final provider metadata that has no per-delta
   wire form. Emit it before `ChatEvent::Done`; `aggregate_chat` moves it into
   `ChatResponse.metadata`. That field is `#[serde(skip)]`, so OpenAI/Anthropic
@@ -315,6 +320,11 @@ axum router through Topcoat at `/api/{*rest}` in addition to `/v1` and
   skip its chat template); `raw` with `template`, `system` or `context` is a
   400, and raw replies omit `context`. `keep_alive`, `template`, `suffix` and
   `think` are accepted and ignored.
+- `options.num_ctx` is carried to the engine as `ChatRequest::num_ctx` for
+  `/api/chat` and `/api/generate`, and as `EmbeddingRequest::num_ctx` for
+  `/api/embed` and `/api/embeddings`. The native Ollama upstream client forwards
+  it as `options.num_ctx`; OpenAI-compatible deployments ignore it. Non-positive
+  and out-of-range values are ignored like `num_predict`.
 - `context` and the Ollama metrics (`total_duration`, `load_duration`,
   `prompt_eval_duration`, `eval_duration`, `prompt_eval_cached_count`) are
   projected when the engine supplies them through `ChatEvent::Metadata` and
@@ -331,8 +341,10 @@ axum router through Topcoat at `/api/{*rest}` in addition to `/v1` and
 The client implements `/api/chat` (streaming NDJSON), `/api/embed` and
 `/api/tags` discovery. Images must be base64 data URLs. Ollama tool calls become
 canonical `ToolCall`s with synthesized IDs. The final metrics and cached prompt
-count are preserved in canonical `Usage`. A 200 response containing an
-`{"error": ...}` NDJSON line is not currently surfaced as an error.
+count are preserved in canonical `Usage`. `ChatRequest::num_ctx` and
+`EmbeddingRequest::num_ctx` are forwarded as `options.num_ctx` when set. A 200
+response containing an `{"error": ...}` NDJSON line is not currently surfaced as
+an error.
 
 Known native-Ollama fidelity limits:
 

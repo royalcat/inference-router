@@ -265,13 +265,18 @@ async fn generate_carries_raw_to_the_engine_and_rejects_conflicts() {
             json!({
                 "model": "test-model",
                 "prompt": "[INST] hi [/INST]",
-                "raw": true
+                "raw": true,
+                "options": {"num_ctx": 16384}
             }),
         ))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert!(requests.lock().unwrap()[0].raw_prompt);
+    {
+        let recorded = requests.lock().unwrap();
+        assert!(recorded[0].raw_prompt);
+        assert_eq!(recorded[0].num_ctx, Some(16384));
+    }
 
     let response = app
         .oneshot(post(
@@ -522,6 +527,7 @@ async fn options_and_json_format_map_onto_the_canonical_request() {
                     "temperature": 0.2,
                     "top_p": 0.9,
                     "top_k": 5,
+                    "num_ctx": 8192,
                     "num_predict": 64,
                     "stop": ["END"],
                     "seed": 42,
@@ -537,6 +543,7 @@ async fn options_and_json_format_map_onto_the_canonical_request() {
     let requests = requests.lock().unwrap();
     let request = &requests[0];
     assert_eq!(request.max_tokens, Some(64));
+    assert_eq!(request.num_ctx, Some(8192));
     assert_eq!(request.temperature, Some(0.2));
     assert_eq!(request.top_p, Some(0.9));
     assert_eq!(request.top_k, Some(5));

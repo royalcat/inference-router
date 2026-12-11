@@ -321,6 +321,7 @@ async fn routes_embeddings_and_maps_usage() {
     let request = EmbeddingRequest {
         model: "public-embed".to_string(),
         input: EmbeddingInput::Texts(vec!["first".to_string(), "second".to_string()]),
+        num_ctx: Some(2048),
         ..EmbeddingRequest::default()
     };
     let response = engine
@@ -338,6 +339,7 @@ async fn routes_embeddings_and_maps_usage() {
     assert_eq!(captured.len(), 1);
     assert_eq!(captured[0]["model"], "bge-m3");
     assert_eq!(captured[0]["input"], json!(["first", "second"]));
+    assert_eq!(captured[0]["options"]["num_ctx"], 2048);
 }
 
 #[tokio::test]
@@ -435,6 +437,7 @@ async fn native_client_maps_request_fields_headers_and_models() {
         temperature: Some(0.5),
         top_p: Some(0.75),
         top_k: Some(40),
+        num_ctx: Some(8192),
         stop: Some(StopSequences::Many(vec!["END".to_string()])),
         seed: Some(7),
         presence_penalty: Some(0.125),
@@ -494,6 +497,7 @@ async fn native_client_maps_request_fields_headers_and_models() {
     assert_eq!(body["options"]["temperature"], 0.5);
     assert_eq!(body["options"]["top_p"], 0.75);
     assert_eq!(body["options"]["top_k"], 40);
+    assert_eq!(body["options"]["num_ctx"], 8192);
     assert_eq!(body["options"]["num_predict"], 64);
     assert_eq!(body["options"]["stop"], json!(["END"]));
     assert_eq!(body["options"]["seed"], 7);
