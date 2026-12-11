@@ -25,6 +25,7 @@ pub struct Limits {
     /// The host's batch storage may still enforce its own file size limit.
     pub files_max_body_bytes: usize,
     pub max_batch_items: usize,
+    /// Service-level cap on one inference call. `None` disables it.
     pub request_timeout: Option<Duration>,
     pub stream_idle_timeout: Option<Duration>,
 }
@@ -311,6 +312,9 @@ impl InferenceService {
             .await
         {
             Ok(mut response) => {
+                if response.model.is_none() {
+                    response.model = Some(model.clone());
+                }
                 if let Some(usage) = &mut response.usage {
                     usage.normalise();
                 }
@@ -342,10 +346,11 @@ impl InferenceService {
         future: impl std::future::Future<Output = Result<T, ApiError>>,
         context: &CallContext,
     ) -> Result<T, ApiError> {
-        let limit = context
-            .remaining()
-            .or(self.limits.request_timeout)
-            .unwrap_or(Duration::from_secs(600));
+        // `None` means no service-level timeout: the host's deadline (if any)
+        // is the only limit. `Limits::default` carries the 600 s default.
+        let Some(limit) = context.remaining().or(self.limits.request_timeout) else {
+            return future.await;
+        };
         match timeout(limit, future).await {
             Ok(result) => result,
             Err(_) => Err(ApiError::timeout("inference request timed out")),
@@ -509,4 +514,84 @@ impl Drop for ObservedStream {
 /// A helper for hosts that only need to record into a tracing span.
 pub fn attribute_bool(context: &CallContext, key: &str) -> Option<bool> {
     context.attributes.get(key).and_then(Value::as_bool)
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+    use futures_util::stream;
+
+    use super::*;
+    use crate::types::{Message, ModelCard};
+
+    struct SlowEngine {
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl Engine for SlowEngine {
+        fn models(&self) -> Vec<ModelCard> {
+            vec![ModelCard::new("slow").with_capabilities(Capabilities {
+                chat: true,
+                ..Capabilities::new()
+            })]
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest,
+            _context: CallContext,
+        ) -> Result<ChatStream, ApiError> {
+            tokio::time::sleep(self.delay).await;
+            Ok(Box::pin(stream::iter(vec![
+                Ok(ChatEvent::Start {
+                    id: "chatcmpl-test".to_string(),
+                    model: "slow".to_string(),
+                    created: 0,
+                    provider: None,
+                }),
+                Ok(ChatEvent::Done),
+            ])))
+        }
+    }
+
+    fn slow_service(delay: Duration, request_timeout: Option<Duration>) -> InferenceService {
+        InferenceService::from_engine(SlowEngine { delay }).with_limits(Limits {
+            request_timeout,
+            ..Limits::default()
+        })
+    }
+
+    fn slow_request() -> ChatRequest {
+        ChatRequest {
+            model: "slow".to_string(),
+            messages: vec![Message::user("hi")],
+            ..ChatRequest::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disabled_request_timeout_does_not_fall_back_to_the_default() {
+        let service = slow_service(Duration::from_secs(700), None);
+        let handle =
+            tokio::spawn(async move { service.chat(slow_request(), CallContext::new()).await });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(701)).await;
+        let stream = handle.await.expect("task").expect("request");
+        drop(stream);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn configured_request_timeout_still_fires() {
+        let service = slow_service(Duration::from_secs(700), Some(Duration::from_secs(5)));
+        let handle =
+            tokio::spawn(async move { service.chat(slow_request(), CallContext::new()).await });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(6)).await;
+        let error = match handle.await.expect("task") {
+            Ok(_) => panic!("expected a timeout"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind, crate::error::ErrorKind::Timeout);
+    }
 }

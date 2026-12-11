@@ -133,7 +133,12 @@ async fn chat_handler(
                 "done": true,
                 "done_reason": "stop",
                 "prompt_eval_count": 12,
-                "eval_count": 7
+                "prompt_eval_cached_count": 4,
+                "eval_count": 7,
+                "total_duration": 100,
+                "load_duration": 20,
+                "prompt_eval_duration": 30,
+                "eval_duration": 40
             })
             .to_string(),
         ]),
@@ -270,6 +275,7 @@ async fn routes_chat_through_native_ollama() {
             }
             ChatEvent::Usage(value) => usage.merge(&value),
             ChatEvent::Finish { reason, .. } => finish = Some(reason),
+            ChatEvent::Metadata(_) => {}
             ChatEvent::Done => {
                 saw_done = true;
                 break;
@@ -286,6 +292,17 @@ async fn routes_chat_through_native_ollama() {
     assert_eq!(usage.prompt_tokens, 12);
     assert_eq!(usage.completion_tokens, 7);
     assert_eq!(usage.total_tokens, 19);
+    assert_eq!(
+        usage
+            .prompt_tokens_details
+            .as_ref()
+            .and_then(|details| details.cached_tokens),
+        Some(4)
+    );
+    assert_eq!(usage.extra["ollama"]["total_duration"], 100);
+    assert_eq!(usage.extra["ollama"]["load_duration"], 20);
+    assert_eq!(usage.extra["ollama"]["prompt_eval_duration"], 30);
+    assert_eq!(usage.extra["ollama"]["eval_duration"], 40);
     assert_eq!(finish, Some(FinishReason::Stop));
     assert!(saw_done);
 

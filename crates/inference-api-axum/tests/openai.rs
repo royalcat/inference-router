@@ -169,7 +169,68 @@ async fn decisions_return_systemone_shape() {
     assert_eq!(response.status(), StatusCode::OK);
     let value = json_body(response).await;
     assert_eq!(value["answers"]["worth"]["noul"], 1.0);
-    assert_eq!(value["usage"]["total_tokens"], 8);
+    assert_eq!(value["usage"]["input_tokens"], 8);
+    assert_eq!(value["usage"]["output_tokens"], 0);
+}
+
+struct DetailEngine;
+
+#[async_trait::async_trait]
+impl inference_api::engine::Engine for DetailEngine {
+    fn models(&self) -> Vec<inference_api::types::ModelCard> {
+        vec![
+            inference_api::types::ModelCard::new("test-model").with_capabilities(
+                inference_api::types::Capabilities {
+                    decisions: true,
+                    ..inference_api::types::Capabilities::new()
+                },
+            ),
+        ]
+    }
+
+    async fn chat(
+        &self,
+        _request: inference_api::types::ChatRequest,
+        _context: inference_api::engine::CallContext,
+    ) -> Result<inference_api::engine::ChatStream, inference_api::error::ApiError> {
+        Err(inference_api::error::ApiError::unsupported("chat"))
+    }
+
+    async fn decide(
+        &self,
+        _request: inference_api::types::DecisionRequest,
+        _context: inference_api::engine::CallContext,
+    ) -> Result<inference_api::types::DecisionResponse, inference_api::error::ApiError> {
+        Err(
+            inference_api::error::ApiError::invalid_request("some questions are invalid")
+                .with_status(422)
+                .with_detail(json!({
+                    "invalid_questions": {"worth": "missing criteria"}
+                })),
+        )
+    }
+}
+
+#[tokio::test]
+async fn decisions_preserve_structured_error_detail() {
+    let app = router(ApiState::new(InferenceService::from_engine(DetailEngine)));
+    let response = app
+        .oneshot(post(
+            "/v1/systemone",
+            json!({
+                "model": "test-model",
+                "state": {"file": "x"},
+                "questions": {"worth": {"type": "noul"}}
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let value = json_body(response).await;
+    assert_eq!(
+        value["detail"]["invalid_questions"]["worth"],
+        "missing criteria"
+    );
 }
 
 #[tokio::test]

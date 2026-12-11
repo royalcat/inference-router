@@ -17,7 +17,7 @@ use inference_api::error::{ApiError, ErrorKind, UpstreamError};
 use inference_api::types::{
     Capabilities, ChatDelta, ChatEvent, ChatRequest, ContentPart, EmbeddingInput, EmbeddingObject,
     EmbeddingRequest, EmbeddingResponse, FinishReason, FunctionCallDelta, Message, MessageContent,
-    ModelCard, Role, StopSequences, Tool, ToolCallDelta, Usage, unix_now,
+    ModelCard, PromptTokensDetails, Role, StopSequences, Tool, ToolCallDelta, Usage, unix_now,
 };
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -689,7 +689,17 @@ struct ChatChunk {
     #[serde(default)]
     prompt_eval_count: Option<u32>,
     #[serde(default)]
+    prompt_eval_cached_count: Option<u32>,
+    #[serde(default)]
     eval_count: Option<u32>,
+    #[serde(default)]
+    total_duration: Option<u64>,
+    #[serde(default)]
+    load_duration: Option<u64>,
+    #[serde(default)]
+    prompt_eval_duration: Option<u64>,
+    #[serde(default)]
+    eval_duration: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -829,6 +839,28 @@ impl NdjsonStream {
                 chunk.prompt_eval_count.unwrap_or_default(),
                 chunk.eval_count.unwrap_or_default(),
             );
+            if let Some(cached) = chunk.prompt_eval_cached_count {
+                usage.prompt_tokens_details = Some(PromptTokensDetails {
+                    cached_tokens: Some(cached),
+                    ..PromptTokensDetails::default()
+                });
+            }
+            let mut ollama = Map::new();
+            for (key, value) in [
+                ("total_duration", chunk.total_duration),
+                ("load_duration", chunk.load_duration),
+                ("prompt_eval_duration", chunk.prompt_eval_duration),
+                ("eval_duration", chunk.eval_duration),
+            ] {
+                if let Some(value) = value {
+                    ollama.insert(key.to_string(), json!(value));
+                }
+            }
+            if !ollama.is_empty() {
+                usage
+                    .extra
+                    .insert("ollama".to_string(), Value::Object(ollama));
+            }
             usage.normalise();
             self.pending.push_back(ChatEvent::Usage(usage));
             self.pending.push_back(ChatEvent::Finish {

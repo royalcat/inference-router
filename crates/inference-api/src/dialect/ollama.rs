@@ -14,8 +14,11 @@
 //!   and ignored.
 //! - `format: "json"` becomes an OpenAI `json_object` response format. A JSON
 //!   schema object becomes a `json_schema` response format.
-//! - `keep_alive`, `template`, `suffix`, `raw` and `think` are accepted and
-//!   ignored: this router does not load models.
+//! - `raw` becomes [`ChatRequest::raw_prompt`]; the engine must not apply its
+//!   chat template. As in native Ollama, `raw` cannot be combined with
+//!   `template`, `system` or `context`.
+//! - `keep_alive`, `template`, `suffix` and `think` are accepted and ignored:
+//!   this router does not load models or render Ollama templates.
 //!
 //! Optional Ollama model metadata lives in [`ModelCard::extra`] under an
 //! `"ollama"` object (`name`, `model`, `modified_at`, `size`, `digest`,
@@ -82,6 +85,8 @@ struct GenerateBody {
     template: Option<String>,
     #[serde(default)]
     raw: Option<bool>,
+    #[serde(default)]
+    context: Option<Vec<i64>>,
     #[serde(default)]
     think: Option<Value>,
 }
@@ -213,9 +218,26 @@ pub fn decode_chat_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
 /// images are supplied.
 pub fn decode_generate_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
     let raw: GenerateBody = decode_json(body)?;
-    // These fields configure Ollama's own runtime and have no canonical
-    // equivalent; accepting them keeps clients from failing on a strict parser.
-    let _ = (&raw.suffix, &raw.template, raw.raw, &raw.think);
+    let raw_mode = raw.raw.unwrap_or(false);
+    // Native Ollama refuses raw mode with a template, system prompt or a
+    // previous context. `suffix` and `think` have no canonical equivalent, so
+    // they are accepted and left to the engine.
+    if raw_mode
+        && (raw
+            .template
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+            || raw.system.as_deref().is_some_and(|value| !value.is_empty())
+            || raw
+                .context
+                .as_deref()
+                .is_some_and(|value| !value.is_empty()))
+    {
+        return Err(ApiError::invalid_request(
+            "raw mode does not support template, system, or context",
+        ));
+    }
+    let _ = (&raw.suffix, &raw.think);
     let options = raw.options.unwrap_or_default();
     let prompt = raw
         .prompt
@@ -246,6 +268,7 @@ pub fn decode_generate_request(body: &[u8]) -> Result<ChatRequest, ApiError> {
         seed: options.seed.and_then(|seed| u64::try_from(seed).ok()),
         presence_penalty: options.presence_penalty,
         frequency_penalty: options.frequency_penalty,
+        raw_prompt: raw_mode,
         ..ChatRequest::default()
     })
 }
@@ -664,7 +687,7 @@ pub fn chat_response(response: &ChatResponse) -> Value {
         }
     }
 
-    json!({
+    let mut object = json!({
         "model": response.model,
         "created_at": timestamp(default_created(response.created)),
         "message": Value::Object(message),
@@ -672,11 +695,18 @@ pub fn chat_response(response: &ChatResponse) -> Value {
         "done_reason": done_reason(choice.and_then(|choice| choice.finish_reason)),
         "prompt_eval_count": prompt_eval_count,
         "eval_count": eval_count,
-    })
+    });
+    if let Some(object) = object.as_object_mut() {
+        insert_metrics(object, response.usage.as_ref());
+    }
+    object
 }
 
 /// Encode a canonical non-streaming generate response.
-pub fn generate_response(response: &ChatResponse) -> Value {
+///
+/// `raw` suppresses `context`, matching native Ollama: raw mode cannot carry a
+/// previous context and does not return one.
+pub fn generate_response(response: &ChatResponse, raw: bool) -> Value {
     let choice = response.choices.first();
     let (prompt_eval_count, eval_count) = usage_counts(response.usage.as_ref());
     let mut object = Map::new();
@@ -706,6 +736,10 @@ pub fn generate_response(response: &ChatResponse) -> Value {
     );
     object.insert("prompt_eval_count".to_string(), json!(prompt_eval_count));
     object.insert("eval_count".to_string(), json!(eval_count));
+    if !raw && let Some(context) = ollama_context(&response.metadata) {
+        object.insert("context".to_string(), context);
+    }
+    insert_metrics(&mut object, response.usage.as_ref());
     Value::Object(object)
 }
 
@@ -803,6 +837,7 @@ impl ChatStreamEncoder {
                     Vec::new()
                 }
             }
+            ChatEvent::Metadata(_) => Vec::new(),
             ChatEvent::Done => {
                 let mut lines = Vec::new();
                 if let Some(line) = self.pending_tool_line() {
@@ -872,7 +907,7 @@ impl ChatStreamEncoder {
 
     fn final_line(&self) -> Value {
         let (prompt_eval_count, eval_count) = usage_counts(Some(&self.usage));
-        json!({
+        let mut object = json!({
             "model": self.model,
             "created_at": timestamp(self.created),
             "message": {"role": "assistant", "content": ""},
@@ -880,7 +915,11 @@ impl ChatStreamEncoder {
             "done_reason": done_reason(self.finish_reason),
             "prompt_eval_count": prompt_eval_count,
             "eval_count": eval_count,
-        })
+        });
+        if let Some(object) = object.as_object_mut() {
+            insert_metrics(object, Some(&self.usage));
+        }
+        object
     }
 }
 
@@ -890,16 +929,20 @@ pub struct GenerateStreamEncoder {
     created: i64,
     usage: Usage,
     finish_reason: Option<FinishReason>,
+    metadata: Map<String, Value>,
+    raw: bool,
     done: bool,
 }
 
 impl GenerateStreamEncoder {
-    pub fn new(model: impl Into<String>) -> Self {
+    pub fn new(model: impl Into<String>, raw: bool) -> Self {
         Self {
             model: model.into(),
             created: default_created(0),
             usage: Usage::default(),
             finish_reason: None,
+            metadata: Map::new(),
+            raw,
             done: false,
         }
     }
@@ -928,6 +971,10 @@ impl GenerateStreamEncoder {
                 self.finish_reason = Some(*reason);
                 Vec::new()
             }
+            ChatEvent::Metadata(metadata) => {
+                self.metadata.extend(metadata.clone());
+                Vec::new()
+            }
             ChatEvent::Done => {
                 self.done = true;
                 vec![self.final_line()]
@@ -946,7 +993,7 @@ impl GenerateStreamEncoder {
 
     fn final_line(&self) -> Value {
         let (prompt_eval_count, eval_count) = usage_counts(Some(&self.usage));
-        json!({
+        let mut object = json!({
             "model": self.model,
             "created_at": timestamp(self.created),
             "response": "",
@@ -954,7 +1001,16 @@ impl GenerateStreamEncoder {
             "done_reason": done_reason(self.finish_reason),
             "prompt_eval_count": prompt_eval_count,
             "eval_count": eval_count,
-        })
+        });
+        if let Some(object) = object.as_object_mut() {
+            if !self.raw
+                && let Some(context) = ollama_context(&self.metadata)
+            {
+                object.insert("context".to_string(), context);
+            }
+            insert_metrics(object, Some(&self.usage));
+        }
+        object
     }
 }
 
@@ -1048,6 +1104,42 @@ fn usage_counts(usage: Option<&Usage>) -> (u32, u32) {
         .unwrap_or((0, 0))
 }
 
+/// Copy the Ollama metrics an engine reported through `Usage::extra["ollama"]`
+/// and `prompt_tokens_details.cached_tokens` onto a wire object.
+fn insert_metrics(object: &mut Map<String, Value>, usage: Option<&Usage>) {
+    let Some(usage) = usage else {
+        return;
+    };
+    if let Some(ollama) = usage.extra.get("ollama").and_then(Value::as_object) {
+        for key in [
+            "total_duration",
+            "load_duration",
+            "prompt_eval_duration",
+            "eval_duration",
+        ] {
+            if let Some(value) = ollama.get(key) {
+                object.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    if let Some(cached) = usage
+        .prompt_tokens_details
+        .as_ref()
+        .and_then(|details| details.cached_tokens)
+    {
+        object.insert("prompt_eval_cached_count".to_string(), json!(cached));
+    }
+}
+
+/// The `context` token ids an engine reported under `metadata["ollama"]`.
+fn ollama_context(metadata: &Map<String, Value>) -> Option<Value> {
+    metadata
+        .get("ollama")
+        .and_then(Value::as_object)
+        .and_then(|ollama| ollama.get("context"))
+        .cloned()
+}
+
 fn default_created(created: i64) -> i64 {
     if created > 0 {
         created
@@ -1108,6 +1200,25 @@ mod tests {
         let error = image_url_to_base64("https://example.com/cat.png").unwrap_err();
         assert_eq!(error.status, 400);
         assert!(error.message.contains("remote image URLs"));
+    }
+
+    #[test]
+    fn generate_raw_is_carried_and_conflicts_are_rejected() {
+        let request =
+            decode_generate_request(br#"{"model":"m","prompt":"[INST] hi [/INST]","raw":true}"#)
+                .unwrap();
+        assert!(request.raw_prompt);
+        assert_eq!(request.messages.len(), 1);
+
+        for body in [
+            br#"{"model":"m","prompt":"hi","raw":true,"system":"s"}"#.as_slice(),
+            br#"{"model":"m","prompt":"hi","raw":true,"template":"t"}"#.as_slice(),
+            br#"{"model":"m","prompt":"hi","raw":true,"context":[1]}"#.as_slice(),
+        ] {
+            let error = decode_generate_request(body).unwrap_err();
+            assert_eq!(error.status, 400);
+            assert!(error.message.contains("raw mode"));
+        }
     }
 
     #[test]

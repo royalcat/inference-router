@@ -364,6 +364,11 @@ pub struct ChatRequest {
     pub service_tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<bool>,
+    /// The prompt is already fully templated and engines must not apply a chat
+    /// template. Set by the native Ollama `/api/generate` dialect from `raw`.
+    /// This is an internal hint: it is never serialized or forwarded upstream.
+    #[serde(skip)]
+    pub raw_prompt: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -429,6 +434,11 @@ pub struct ChatResponse {
     pub system_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// Final response metadata that has no wire form in this dialect, such as
+    /// Ollama's `context` token ids. Dialect adapters may project it; OpenAI
+    /// and Anthropic responses never serialize it.
+    #[serde(skip)]
+    pub metadata: Map<String, Value>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -444,6 +454,7 @@ impl ChatResponse {
             usage: None,
             system_fingerprint: None,
             provider: None,
+            metadata: Map::new(),
             extra: Map::new(),
         }
     }
@@ -529,6 +540,11 @@ pub enum ChatEvent {
         index: u32,
         reason: FinishReason,
     },
+    /// Final response metadata with no per-delta wire form, for example Ollama's
+    /// `context` token ids. `aggregate_chat` merges it into
+    /// [`ChatResponse::metadata`]; dialect encoders may project known keys.
+    /// Emit it before [`ChatEvent::Done`].
+    Metadata(Map<String, Value>),
     Done,
 }
 

@@ -97,6 +97,7 @@ impl OpenAiCompatibleClient {
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         let parsed: Option<Value> = serde_json::from_str(&text).ok();
+        let detail = parsed.as_ref().and_then(|value| value.get("detail"));
         let message = parsed
             .as_ref()
             .and_then(|value| {
@@ -104,7 +105,7 @@ impl OpenAiCompatibleClient {
                     .get("error")
                     .and_then(|error| error.get("message"))
                     .and_then(Value::as_str)
-                    .or_else(|| value.get("detail").and_then(Value::as_str))
+                    .or_else(|| detail.and_then(Value::as_str))
                     .or_else(|| value.get("message").and_then(Value::as_str))
             })
             .map(str::to_string)
@@ -124,7 +125,7 @@ impl OpenAiCompatibleClient {
             500..=599 => inference_api::ErrorKind::Upstream,
             _ => inference_api::ErrorKind::InvalidRequest,
         };
-        ApiError::new(kind, message)
+        let mut error = ApiError::new(kind, message)
             .with_status(status.as_u16())
             .with_upstream(UpstreamError {
                 message: text.chars().take(500).collect(),
@@ -135,7 +136,11 @@ impl OpenAiCompatibleClient {
                     .and_then(|value| value.get("error").and_then(|error| error.get("code")))
                     .and_then(Value::as_str)
                     .map(str::to_string),
-            })
+            });
+        if let Some(detail) = detail.filter(|detail| !detail.is_string()) {
+            error = error.with_detail(detail.clone());
+        }
+        error
     }
 }
 
@@ -225,15 +230,36 @@ impl ProviderClient for OpenAiCompatibleClient {
         if !response.status().is_success() {
             return Err(self.error_from_response(response).await);
         }
-        let mut response: DecisionResponse = response
+        let value: Value = response
             .json()
             .await
             .map_err(|error| ApiError::upstream(format!("invalid systemone response: {error}")))?;
-        if let Some(usage) = &mut response.usage {
-            usage.normalise();
-        }
-        Ok(response)
+        decode_decision_response(value)
     }
+}
+
+/// Decode a SystemOne response, whose usage is `{input_tokens, output_tokens}`.
+fn decode_decision_response(value: Value) -> Result<DecisionResponse, ApiError> {
+    let mut response: DecisionResponse = serde_json::from_value(value.clone())
+        .map_err(|error| ApiError::upstream(format!("invalid systemone response: {error}")))?;
+    if let Some(usage) = value.get("usage")
+        && (usage.get("input_tokens").is_some() || usage.get("output_tokens").is_some())
+    {
+        response.usage = Some(Usage::new(
+            usage
+                .get("input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32,
+            usage
+                .get("output_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32,
+        ));
+    }
+    if let Some(usage) = &mut response.usage {
+        usage.normalise();
+    }
+    Ok(response)
 }
 
 #[async_trait]
@@ -426,5 +452,26 @@ impl Stream for OpenAiSseStream {
                 Poll::Pending => return Poll::Pending,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn systemone_usage_is_read_from_input_and_output_tokens() {
+        let response = decode_decision_response(json!({
+            "model": "m",
+            "answers": {"q": {"noul": 1.0}},
+            "usage": {"input_tokens": 120, "output_tokens": 12}
+        }))
+        .unwrap();
+        let usage = response.usage.expect("usage");
+        assert_eq!(usage.prompt_tokens, 120);
+        assert_eq!(usage.completion_tokens, 12);
+        assert_eq!(usage.total_tokens, 132);
     }
 }

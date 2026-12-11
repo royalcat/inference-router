@@ -114,6 +114,9 @@ pub async fn aggregate_chat(
             ChatEvent::Finish { index, reason } => {
                 choices.entry(index).or_default().finish_reason = Some(reason);
             }
+            ChatEvent::Metadata(metadata) => {
+                response.metadata.extend(metadata);
+            }
             ChatEvent::Done => break,
         }
     }

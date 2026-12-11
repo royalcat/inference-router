@@ -705,6 +705,7 @@ impl StreamEncoder {
                 self.close_open(&mut out);
                 self.finish_reason = Some(*reason);
             }
+            ChatEvent::Metadata(_) => {}
             ChatEvent::Done => out.extend(self.finish()),
         }
         out

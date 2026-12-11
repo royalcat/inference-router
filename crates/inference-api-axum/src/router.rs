@@ -344,10 +344,13 @@ async fn ollama_generate(
     if request.is_streaming() {
         ollama_stream_generate(state, context, request).await
     } else {
+        let raw = request.raw_prompt;
         match state.service.chat_complete(request, context).await {
-            Ok(response) => {
-                (StatusCode::OK, Json(ollama::generate_response(&response))).into_response()
-            }
+            Ok(response) => (
+                StatusCode::OK,
+                Json(ollama::generate_response(&response, raw)),
+            )
+                .into_response(),
             Err(error) => ollama_error_response(&error),
         }
     }
@@ -362,7 +365,7 @@ async fn ollama_stream_generate(
         Ok(stream) => stream,
         Err(error) => return ollama_error_response(&error),
     };
-    let encoder = ollama::GenerateStreamEncoder::new(request.model);
+    let encoder = ollama::GenerateStreamEncoder::new(request.model, request.raw_prompt);
     let initial = (stream, encoder, VecDeque::<Value>::new(), false);
     let lines = stream::unfold(initial, |state| async move {
         let (mut stream, mut encoder, mut queue, mut ended) = state;
@@ -667,10 +670,7 @@ async fn decisions(
     );
     match state.service.decide(request, context).await {
         Ok(response) => (StatusCode::OK, Json(systemone::response_json(&response))).into_response(),
-        Err(error) => systemone_error(
-            StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            json!(error.message),
-        ),
+        Err(error) => systemone_api_error(&error),
     }
 }
 
@@ -818,10 +818,7 @@ async fn cancel_batch(
 
 fn error_response(path: &str, error: &ApiError) -> Response {
     if path.ends_with("/systemone") {
-        return systemone_error(
-            StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-            json!(error.message),
-        );
+        return systemone_api_error(error);
     }
     if path.ends_with("/v1/messages") {
         return anthropic_error_response(error);
@@ -888,4 +885,9 @@ fn error_type(kind: ErrorKind) -> &'static str {
 
 fn systemone_error(status: StatusCode, detail: Value) -> Response {
     (status, Json(json!({"detail": detail}))).into_response()
+}
+
+fn systemone_api_error(error: &ApiError) -> Response {
+    let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    (status, Json(systemone::error_body(error))).into_response()
 }

@@ -1,6 +1,7 @@
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// Stable, transport-independent error classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +64,13 @@ pub struct ApiError {
     pub retry_after_s: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upstream: Option<UpstreamError>,
+    /// Structured error payload for dialects whose envelope allows one.
+    ///
+    /// SystemOne (TypeSafe/Jev) documents `{"detail": ...}` with a string or an
+    /// object, so an engine can return `{"invalid_questions": {...}}` here.
+    /// OpenAI, Anthropic and Ollama use `message` and ignore this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Value>,
 }
 
 impl ApiError {
@@ -75,6 +83,7 @@ impl ApiError {
             code: None,
             retry_after_s: None,
             upstream: None,
+            detail: None,
         }
     }
 
@@ -144,6 +153,12 @@ impl ApiError {
 
     pub fn with_upstream(mut self, upstream: UpstreamError) -> Self {
         self.upstream = Some(upstream);
+        self
+    }
+
+    /// Attach a structured dialect-specific detail payload.
+    pub fn with_detail(mut self, detail: Value) -> Self {
+        self.detail = Some(detail);
         self
     }
 

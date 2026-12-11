@@ -160,7 +160,26 @@ docs/                    architecture, compatibility, ADRs
   `inference-api/src/dialect/`.
 - `InferenceService` is the shared execution path for HTTP handlers and batch
   workers. It owns timeout, observer calls, usage aggregation and response-body
-  capture.
+  capture. `Limits.request_timeout = None` disables the service timeout;
+  `Limits::default()` is 600 s. `CallContext.deadline` still applies when set.
+  `Limits.stream_idle_timeout` is configured but not currently enforced.
+- `ChatRequest.model` is required and exact-matches a served `ModelCard`. Do not
+  add optional-model or arbitrary-alias matching; a host that wants an alias
+  registers another card/virtual model.
+- `ChatRequest.raw_prompt` is an internal, non-serialized hint set by the native
+  Ollama `raw` field. Engines must skip their chat template when it is true; do
+  not forward it to upstream providers.
+- `ChatEvent::Metadata` carries final provider metadata that has no per-delta
+  wire form. Emit it before `ChatEvent::Done`; `aggregate_chat` moves it into
+  `ChatResponse.metadata`. That field is `#[serde(skip)]`, so OpenAI/Anthropic
+  responses never leak it. Ollama uses `metadata["ollama"]["context"]`.
+- Ollama timing metrics travel in `Usage.extra["ollama"]` (`total_duration`,
+  `load_duration`, `prompt_eval_duration`, `eval_duration`) and cached prompt
+  tokens in `prompt_tokens_details.cached_tokens`. `Usage::merge` preserves
+  `extra` (deep-merging nested objects) and `cost_details`.
+- `ApiError.detail` (built with `with_detail`) is the structured detail carrier.
+  Only the SystemOne dialect projects it as `{"detail": ...}`; OpenAI, Anthropic
+  and Ollama errors keep using `message`.
 - `ApiObserver` receives `on_start` once a validated request is about to reach
   the engine, and `on_finish` for every finished request. The server writes
   request logs and hourly usage buckets in `on_finish` and tracks in-flight
@@ -254,7 +273,7 @@ INFERENCE_MCP_ENABLED=true
 INFERENCE_MCP_ALLOWED_HOSTS=host:port,...    # optional Host allowlist
 INFERENCE_MCP_ALLOWED_ORIGINS=https://...    # optional browser origins
 INFERENCE_REQUEST_TIMEOUT_SECS=600           # 0 disables
-INFERENCE_STREAM_IDLE_TIMEOUT_SECS=300       # 0 disables
+INFERENCE_STREAM_IDLE_TIMEOUT_SECS=300       # configured, not enforced yet
 INFERENCE_MAX_BODY_BYTES=33554432
 INFERENCE_FILES_MAX_BODY_BYTES=...           # optional /v1/files cap, 0 disables
 INFERENCE_MEDIA_FETCH_ALLOW_PRIVATE=false    # provider media inlining
@@ -276,6 +295,9 @@ server warns and uses an ephemeral key. Generate with `openssl rand -base64 32`.
   returns 413 for the 64 MiB store cap.
 - The store cap is `batch::MAX_FILE_BYTES` (64 MiB) and is intentionally not
   configurable. Startup warns when the HTTP cap is wider than it.
+- SystemOne intentionally uses the global 32 MiB cap. Ollama's `/v1/systemone`
+  OpenAPI also specifies 32 MiB; the old d3 96 MiB figure is a d3-specific media
+  extension. Do not add a per-route SystemOne cap just to match it.
 - Test: `crates/inference-api-axum/tests/files_limit.rs`.
 
 ## Ollama
@@ -289,7 +311,14 @@ axum router through Topcoat at `/api/{*rest}` in addition to `/v1` and
 - Chat/generate streaming is NDJSON (`application/x-ndjson`), not SSE.
 - Images are base64 without a `data:` prefix; remote image URLs are rejected for
   Ollama.
-- `keep_alive`, `template`, `suffix` and `raw` are accepted and ignored.
+- `raw` is carried to the engine as `ChatRequest::raw_prompt` (the engine must
+  skip its chat template); `raw` with `template`, `system` or `context` is a
+  400, and raw replies omit `context`. `keep_alive`, `template`, `suffix` and
+  `think` are accepted and ignored.
+- `context` and the Ollama metrics (`total_duration`, `load_duration`,
+  `prompt_eval_duration`, `eval_duration`, `prompt_eval_cached_count`) are
+  projected when the engine supplies them through `ChatEvent::Metadata` and
+  `Usage`; native Ollama omits them when unknown.
 - `pull`, `create`, `copy`, `delete`, `push` and `/api/blobs/*` return `501`.
 - `GET /` is not served by the gateway; Topcoat owns `/`. Use `/api/version` for
   an Ollama identity check.
@@ -301,8 +330,38 @@ axum router through Topcoat at `/api/{*rest}` in addition to `/v1` and
 `ProviderKind::Ollama` uses `OLLAMA` root URLs (`http://host:11434`, not `/v1`).
 The client implements `/api/chat` (streaming NDJSON), `/api/embed` and
 `/api/tags` discovery. Images must be base64 data URLs. Ollama tool calls become
-canonical `ToolCall`s with synthesized IDs. A 200 response containing an
+canonical `ToolCall`s with synthesized IDs. The final metrics and cached prompt
+count are preserved in canonical `Usage`. A 200 response containing an
 `{"error": ...}` NDJSON line is not currently surfaced as an error.
+
+Known native-Ollama fidelity limits:
+
+- A model name without a tag (`llama3.2`) is not resolved to `:latest`.
+- An empty prompt/messages list means "load the model" in native Ollama; the
+  gateway rejects it because it does not load models.
+- Embed responses do not yet project the Ollama timing metrics.
+
+## SystemOne
+
+- `/v1/systemone` targets the TypeSafe/Jev envelope:
+  `{"model", "answers", "usage": {"input_tokens", "output_tokens"}}`.
+  `systemone::response_json` owns this projection; never put a raw
+  `DecisionResponse` on the wire (including batch output).
+- Errors are `{"detail": ...}`. An engine returns a structured detail through
+  `ApiError::invalid_request(...).with_status(422).with_detail(json!({...}))`; for
+  example `{"invalid_questions": {qid: message}}`. `systemone::error_body`
+  preserves string or object detail. The router's `systemone_api_error` helper is
+  the only error path; do not wrap `error.message` again.
+- `InferenceService::decide` backfills `DecisionResponse.model` from the resolved
+  model when the engine leaves it empty.
+- The OpenAI-compatible provider client parses SystemOne usage from
+  `input_tokens`/`output_tokens` and preserves object error detail when proxying
+  an upstream SystemOne deployment.
+- The request envelope is intentionally permissive (`model` optional, engine owns
+  question validation). The transport validates JSON and status only.
+- Ollama also exposes `/v1/systemone`, but its OpenAPI uses `{"error": ...}` and
+  400/413. This endpoint currently follows TypeSafe/Jev `{"detail": ...}`; do not
+  silently switch one envelope for the other without a compatibility decision.
 
 ## Provider media inlining
 
@@ -356,6 +415,9 @@ canonical `ToolCall`s with synthesized IDs. A 200 response containing an
   `{custom_id, method, url, body}`.
 - Supported `url`: `/v1/chat/completions`, `/v1/messages`, `/v1/embeddings`,
   `/v1/systemone` (and `/api/v1/*` aliases).
+- A SystemOne batch item's `response.body` goes through
+  `systemone::response_json`, not raw `DecisionResponse` serialization, so the
+  `{input_tokens, output_tokens}` usage shape is preserved.
 - Files and output are DB BLOBs. Both backends use the 64 MB cap; no object
   store yet. `INFERENCE_FILES_MAX_BODY_BYTES` controls only the HTTP upload cap
   and does not raise the store cap.
@@ -598,6 +660,14 @@ non-root. Turso data is `/data/router.db` in the `server-turso` profile.
 - OIDC full-flow integration test against a real IdP.
 - OpenAI Responses API.
 - Native Ollama tool-call ID fidelity and mid-stream error surfacing.
+- `Limits.stream_idle_timeout` / `INFERENCE_STREAM_IDLE_TIMEOUT_SECS` is wired into
+  configuration but not enforced by the service or the axum streams.
+- Native Ollama: default `:latest` tag resolution, prompt-less "load model"
+  semantics, and embed timing metrics are not implemented.
+- SystemOne request-envelope validation (required `model`/`state`, nonempty
+  `questions`) is left to the engine; the transport is permissive.
+- Ollama's `/v1/systemone` error envelope (`{"error": ...}`) and TypeSafe's
+  `{"detail": ...}` are not both supported; the current endpoint follows TypeSafe.
 - Media fetch DNS rebinding: the pre-fetch resolution check is not pinned to the
   connection; a filtering DNS resolver would make the SSRF guard airtight.
 - Persistent media cache for provider inlining (currently per request only) and a

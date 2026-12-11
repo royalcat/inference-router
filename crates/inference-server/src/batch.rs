@@ -9,7 +9,7 @@ use inference_api::batch::{
     BatchItemRequest, BatchObject, BatchRequestCounts, BatchService, BatchStatus,
     CreateBatchRequest, FileObject,
 };
-use inference_api::dialect::anthropic;
+use inference_api::dialect::{anthropic, systemone};
 use inference_api::engine::{CallContext, Principal};
 use inference_api::error::ApiError;
 use inference_api::service::InferenceService;
@@ -427,7 +427,7 @@ async fn execute(
                 .usage
                 .as_ref()
                 .and_then(|usage| serde_json::to_value(usage).ok());
-            Ok((serde_json::to_value(response).unwrap_or_default(), usage))
+            Ok((systemone::response_json(&response), usage))
         }
         "/v1/messages" => {
             let bytes = serde_json::to_vec(&body)

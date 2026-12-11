@@ -84,6 +84,53 @@ impl Usage {
         if other.completion_tokens_details.is_some() {
             self.completion_tokens_details = other.completion_tokens_details.clone();
         }
+        if other.cost_details.is_some() {
+            self.cost_details = other.cost_details.clone();
+        }
+        for (key, value) in &other.extra {
+            match (self.extra.get_mut(key), value) {
+                (
+                    Some(serde_json::Value::Object(existing)),
+                    serde_json::Value::Object(incoming),
+                ) => {
+                    existing.extend(incoming.clone());
+                }
+                _ => {
+                    self.extra.insert(key.clone(), value.clone());
+                }
+            }
+        }
         self.normalise();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn merge_keeps_provider_usage_extras() {
+        let mut first = Usage::new(4, 0);
+        first
+            .extra
+            .insert("ollama".to_string(), json!({"total_duration": 10}));
+        first.cost_details = Some(json!({"upstream": 1}));
+
+        let mut second = Usage::new(4, 6);
+        second
+            .extra
+            .insert("ollama".to_string(), json!({"eval_duration": 20}));
+
+        first.merge(&second);
+        assert_eq!(first.completion_tokens, 6);
+        assert_eq!(first.extra["ollama"]["total_duration"], 10);
+        assert_eq!(first.extra["ollama"]["eval_duration"], 20);
+        assert_eq!(
+            first.cost_details,
+            Some(json!({"upstream": 1})),
+            "a later usage event without cost details must not erase them"
+        );
     }
 }

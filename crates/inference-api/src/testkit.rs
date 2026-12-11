@@ -2,12 +2,14 @@
 
 use async_trait::async_trait;
 
+use serde_json::{Map, Value};
+
 use crate::engine::{CallContext, ChatStream, Engine};
 use crate::error::ApiError;
 use crate::types::{
     Capabilities, ChatDelta, ChatEvent, ChatRequest, DecisionRequest, DecisionResponse,
     EmbeddingInput, EmbeddingObject, EmbeddingRequest, EmbeddingResponse, FinishReason,
-    MessageContent, ModelCard, Role,
+    MessageContent, ModelCard, Role, Usage,
 };
 
 /// A deterministic engine that streams a fixed set of text chunks.
@@ -15,6 +17,8 @@ pub struct FakeEngine {
     model: String,
     chunks: Vec<String>,
     capabilities: Capabilities,
+    usage: Usage,
+    metadata: Map<String, Value>,
 }
 
 impl FakeEngine {
@@ -34,6 +38,8 @@ impl FakeEngine {
                 json_mode: true,
                 reasoning: true,
             },
+            usage: Usage::new(7, 3),
+            metadata: Map::new(),
         }
     }
 
@@ -44,6 +50,16 @@ impl FakeEngine {
 
     pub fn with_capabilities(mut self, capabilities: Capabilities) -> Self {
         self.capabilities = capabilities;
+        self
+    }
+
+    pub fn with_usage(mut self, usage: Usage) -> Self {
+        self.usage = usage;
+        self
+    }
+
+    pub fn with_metadata(mut self, metadata: Map<String, Value>) -> Self {
+        self.metadata = metadata;
         self
     }
 
@@ -94,7 +110,10 @@ impl Engine for FakeEngine {
                 },
             }));
         }
-        events.push(Ok(ChatEvent::Usage(crate::types::Usage::new(7, 3))));
+        events.push(Ok(ChatEvent::Usage(self.usage.clone())));
+        if !self.metadata.is_empty() {
+            events.push(Ok(ChatEvent::Metadata(self.metadata.clone())));
+        }
         events.push(Ok(ChatEvent::Finish {
             index: 0,
             reason: FinishReason::Stop,

@@ -17,7 +17,7 @@ one-time fixes over compatibility code. See
 | OpenRouter chat | `POST /api/v1/chat/completions` | Done | Aliases, provider preferences parsed |
 | OpenAI embeddings | `POST /v1/embeddings` | Done | String, list and token inputs |
 | Anthropic Messages | `POST /v1/messages` | Done | Non-stream and SSE; `x-api-key` or bearer |
-| SystemOne decisions | `POST /v1/systemone` | Done | Envelope and `{"detail"}` errors |
+| SystemOne decisions | `POST /v1/systemone` | Done | Envelope, structured `{"detail"}` errors, `{input_tokens, output_tokens}` usage |
 | Batch files | `POST /v1/files` | Done | Multipart `file` + `purpose` |
 | Batch jobs | `POST /v1/batches` | Done | OpenAI JSONL items; `/v1/chat/completions`, `/v1/messages`, `/v1/embeddings`, `/v1/systemone` |
 | Batch status/cancel | `GET/POST /v1/batches/...` | Done | Postgres queue |
@@ -27,8 +27,8 @@ one-time fixes over compatibility code. See
 | Tools | Chat/messages | Done | Request/response mapping; streaming tool calls basic |
 | OpenAI Responses | `/v1/responses` | Not implemented | Future |
 | OpenAI audio/images | — | Not implemented | Out of scope |
-| Native Ollama server | `/api/version`, `/api/tags`, `/api/show`, `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings` | Done | NDJSON streaming; same API-token auth |
-| Ollama upstream provider | `ProviderKind::Ollama` | Done | `/api/chat`, `/api/embed`, `/api/tags`; images base64 only |
+| Native Ollama server | `/api/version`, `/api/tags`, `/api/show`, `/api/chat`, `/api/generate`, `/api/embed`, `/api/embeddings` | Done | NDJSON streaming; `raw`, `context` and metrics when the engine supplies them; same API-token auth |
+| Ollama upstream provider | `ProviderKind::Ollama` | Done | `/api/chat`, `/api/embed`, `/api/tags`; images base64 only; final metrics preserved |
 | Provider media inlining | `providers.inline_media` | Done | Opt-in URL-to-base64 conversion for chat, embeddings and decisions; `file_id` via the provider files API |
 | Ollama management | `pull`, `create`, `delete`, `push`, `blobs` | Not implemented | 501 by design |
 | Management API | `/manage/v1/*` | Done | Admin-only; OIDC access token or `sk-mg-` token |
@@ -38,6 +38,9 @@ one-time fixes over compatibility code. See
 
 ## Known fidelity limits
 
+- Ollama `context` and timing metrics are only returned when the engine reports
+  them; the gateway does not fabricate them. `template` and `suffix` are still
+  accepted and ignored.
 - Streaming request body logs reconstruct text only; tool-call and reasoning
   deltas are not reassembled.
 - Anthropic `stop_sequence` is not carried in the canonical response.

@@ -7,9 +7,11 @@ use inference_api::engine::{CallContext, ChatStream, Engine};
 use inference_api::error::ApiError;
 use inference_api::service::InferenceService;
 use inference_api::testkit::FakeEngine;
-use inference_api::types::{ChatRequest, ContentPart, MessageContent, ModelCard, Role};
+use inference_api::types::{
+    ChatRequest, ContentPart, MessageContent, ModelCard, PromptTokensDetails, Role, Usage,
+};
 use inference_api_axum::router::{ApiState, StaticTokenAuth, router};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tower::ServiceExt;
 
 fn app() -> axum::Router {
@@ -222,6 +224,141 @@ async fn streaming_generate_emits_response_chunks() {
     }
     assert_eq!(content, "hello world");
     assert_eq!(lines.last().unwrap()["done"], true);
+}
+
+fn metrics_engine() -> FakeEngine {
+    let mut usage = Usage::new(7, 3);
+    usage.extra.insert(
+        "ollama".to_string(),
+        json!({
+            "total_duration": 100,
+            "load_duration": 20,
+            "prompt_eval_duration": 30,
+            "eval_duration": 40
+        }),
+    );
+    usage.prompt_tokens_details = Some(PromptTokensDetails {
+        cached_tokens: Some(2),
+        ..PromptTokensDetails::default()
+    });
+    let mut metadata = Map::new();
+    metadata.insert("ollama".to_string(), json!({"context": [1, 2, 3]}));
+    FakeEngine::new("test-model")
+        .with_usage(usage)
+        .with_metadata(metadata)
+}
+
+#[tokio::test]
+async fn generate_carries_raw_to_the_engine_and_rejects_conflicts() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let app = router(ApiState::new(InferenceService::from_engine(
+        RecordingEngine {
+            inner: FakeEngine::new("test-model"),
+            requests: requests.clone(),
+        },
+    )));
+
+    let response = app
+        .clone()
+        .oneshot(post(
+            "/api/generate",
+            json!({
+                "model": "test-model",
+                "prompt": "[INST] hi [/INST]",
+                "raw": true
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(requests.lock().unwrap()[0].raw_prompt);
+
+    let response = app
+        .oneshot(post(
+            "/api/generate",
+            json!({
+                "model": "test-model",
+                "prompt": "hi",
+                "raw": true,
+                "system": "Be brief."
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let value = json_body(response).await;
+    assert!(
+        value["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("raw mode"))
+    );
+}
+
+#[tokio::test]
+async fn generate_and_chat_return_metrics_and_generate_returns_context() {
+    let app = router(ApiState::new(InferenceService::from_engine(
+        metrics_engine(),
+    )));
+
+    let response = app
+        .clone()
+        .oneshot(post(
+            "/api/generate",
+            json!({"model": "test-model", "prompt": "hi"}),
+        ))
+        .await
+        .unwrap();
+    let value = json_body(response).await;
+    assert_eq!(value["context"], json!([1, 2, 3]));
+    assert_eq!(value["total_duration"], 100);
+    assert_eq!(value["load_duration"], 20);
+    assert_eq!(value["prompt_eval_duration"], 30);
+    assert_eq!(value["eval_duration"], 40);
+    assert_eq!(value["prompt_eval_cached_count"], 2);
+
+    let response = app
+        .clone()
+        .oneshot(post(
+            "/api/generate",
+            json!({"model": "test-model", "prompt": "hi", "raw": true}),
+        ))
+        .await
+        .unwrap();
+    let value = json_body(response).await;
+    assert!(value.get("context").is_none());
+    assert_eq!(value["total_duration"], 100);
+
+    let response = app
+        .oneshot(post(
+            "/api/chat",
+            json!({"model": "test-model", "messages": [{"role": "user", "content": "hi"}]}),
+        ))
+        .await
+        .unwrap();
+    let value = json_body(response).await;
+    assert!(value.get("context").is_none());
+    assert_eq!(value["total_duration"], 100);
+    assert_eq!(value["eval_duration"], 40);
+    assert_eq!(value["prompt_eval_cached_count"], 2);
+}
+
+#[tokio::test]
+async fn streaming_generate_returns_context_and_metrics() {
+    let app = router(ApiState::new(InferenceService::from_engine(
+        metrics_engine(),
+    )));
+    let response = app
+        .oneshot(post(
+            "/api/generate",
+            json!({"model": "test-model", "prompt": "hi", "stream": true}),
+        ))
+        .await
+        .unwrap();
+    let lines = parse_ndjson(&body_text(response).await);
+    let last = lines.last().unwrap();
+    assert_eq!(last["context"], json!([1, 2, 3]));
+    assert_eq!(last["total_duration"], 100);
+    assert_eq!(last["prompt_eval_cached_count"], 2);
 }
 
 #[tokio::test]

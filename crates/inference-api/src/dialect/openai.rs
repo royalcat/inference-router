@@ -82,6 +82,7 @@ pub fn chat_chunk(
             }]
         })),
         ChatEvent::Done => None,
+        ChatEvent::Metadata(_) => None,
     }
 }
 
