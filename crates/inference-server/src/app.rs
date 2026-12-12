@@ -49,31 +49,35 @@ pub struct ReloadableEngine {
     store: Arc<dyn Store>,
     master_key: MasterKey,
     media: MediaFetchOptions,
+    default_stream_idle_ms: Option<u64>,
     current: RwLock<Arc<RouterEngine>>,
 }
 
 impl ReloadableEngine {
     pub async fn load(store: Arc<dyn Store>, master_key: MasterKey) -> Result<Arc<Self>, ApiError> {
-        Self::load_with_media(store, master_key, MediaFetchOptions::default()).await
+        Self::load_with_media(store, master_key, MediaFetchOptions::default(), None).await
     }
 
     pub async fn load_with_media(
         store: Arc<dyn Store>,
         master_key: MasterKey,
         media: MediaFetchOptions,
+        default_stream_idle_ms: Option<u64>,
     ) -> Result<Arc<Self>, ApiError> {
-        let catalog = load_catalog(&store, &master_key).await?;
+        let catalog = load_catalog(&store, &master_key, default_stream_idle_ms).await?;
         let engine = RouterEngine::with_media_options(catalog, media.clone())?;
         Ok(Arc::new(Self {
             store,
             master_key,
             media,
+            default_stream_idle_ms,
             current: RwLock::new(Arc::new(engine)),
         }))
     }
 
     pub async fn reload(&self) -> Result<(), ApiError> {
-        let catalog = load_catalog(&self.store, &self.master_key).await?;
+        let catalog =
+            load_catalog(&self.store, &self.master_key, self.default_stream_idle_ms).await?;
         let engine = RouterEngine::with_media_options(catalog, self.media.clone())?;
         *self
             .current
@@ -173,8 +177,16 @@ pub async fn build_api_with_live(
     media: MediaFetchOptions,
     live: Arc<LiveRequests>,
 ) -> Result<(Router, Arc<ReloadableEngine>, InferenceService), ApiError> {
-    let engine =
-        ReloadableEngine::load_with_media(store.clone(), master_key.clone(), media).await?;
+    let default_stream_idle_ms = limits
+        .stream_idle_timeout
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok());
+    let engine = ReloadableEngine::load_with_media(
+        store.clone(),
+        master_key.clone(),
+        media,
+        default_stream_idle_ms,
+    )
+    .await?;
     let service = InferenceService::new(engine.clone() as Arc<dyn Engine>)
         .with_limits(limits)
         .with_observer(Arc::new(DbObserver::new(store.clone(), live)));

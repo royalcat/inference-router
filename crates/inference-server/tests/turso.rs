@@ -133,6 +133,7 @@ async fn seed_at(store: &Arc<dyn Store>, upstream: String) -> String {
             api_key_ciphertext: None,
             headers: json!({}),
             timeout_ms: None,
+            stream_idle_timeout_ms: None,
             enabled: true,
             inline_media: false,
             created_at: time::OffsetDateTime::now_utc(),
@@ -548,18 +549,22 @@ async fn turso_management_token_and_catalog_crud() {
         api_key_ciphertext: None,
         headers: json!({}),
         timeout_ms: None,
+        stream_idle_timeout_ms: Some(120_000),
         enabled: true,
         inline_media: false,
         created_at: time::OffsetDateTime::now_utc(),
     };
     store.insert_provider(&provider).await.unwrap();
     let mut fetched = store.get_provider(provider.id).await.unwrap().unwrap();
+    assert_eq!(fetched.stream_idle_timeout_ms, Some(120_000));
     fetched.name = "renamed".to_string();
     fetched.inline_media = true;
+    fetched.stream_idle_timeout_ms = Some(0);
     store.update_provider(&fetched).await.unwrap();
     let fetched = store.get_provider(provider.id).await.unwrap().unwrap();
     assert_eq!(fetched.name, "renamed");
     assert!(fetched.inline_media);
+    assert_eq!(fetched.stream_idle_timeout_ms, Some(0));
     store.delete_provider(provider.id).await.unwrap();
 
     let model = ModelRecord {

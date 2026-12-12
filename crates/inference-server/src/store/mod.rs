@@ -146,6 +146,9 @@ pub struct ProviderRecord {
     pub api_key_ciphertext: Option<Vec<u8>>,
     pub headers: Value,
     pub timeout_ms: Option<i32>,
+    /// Per-provider stream idle deadline. `None` inherits the host default,
+    /// `Some(0)` disables it and a positive value is milliseconds.
+    pub stream_idle_timeout_ms: Option<i32>,
     pub enabled: bool,
     pub inline_media: bool,
     pub created_at: OffsetDateTime,

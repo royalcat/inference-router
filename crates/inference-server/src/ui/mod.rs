@@ -124,6 +124,7 @@ pub fn router_with_assets(
         .route(routing::create_provider)
         .route(routing::toggle_provider)
         .route(routing::toggle_inline_media)
+        .route(routing::update_stream_idle_timeout)
         .route(users::update_role)
         .route(users::update_status)
         .route(batches::download)

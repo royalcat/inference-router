@@ -12,9 +12,13 @@ use crate::crypto::MasterKey;
 use crate::store::Store;
 
 /// Load the provider/model graph from the selected database.
+///
+/// `default_stream_idle_ms` is the host-wide stream idle deadline used by
+/// providers that do not set their own. `None` disables the default.
 pub async fn load_catalog(
     store: &Arc<dyn Store>,
     master_key: &MasterKey,
+    default_stream_idle_ms: Option<u64>,
 ) -> Result<Catalog, ApiError> {
     let mut catalog = Catalog::new();
 
@@ -51,6 +55,13 @@ pub async fn load_catalog(
         };
         let headers: HashMap<String, String> =
             serde_json::from_value(provider.headers).unwrap_or_default();
+        // NULL inherits the host default; 0 disables the deadline for this
+        // provider; a positive value is milliseconds.
+        let stream_idle_timeout_ms = match provider.stream_idle_timeout_ms {
+            Some(value) if value <= 0 => None,
+            Some(value) => Some(value as u64),
+            None => default_stream_idle_ms,
+        };
         catalog.add_provider(ProviderConfig {
             id: provider.id.to_string(),
             name: provider.name,
@@ -59,6 +70,7 @@ pub async fn load_catalog(
             api_key,
             headers,
             timeout_ms: provider.timeout_ms.map(|value| value.max(0) as u64),
+            stream_idle_timeout_ms,
             inline_media: provider.inline_media,
         });
     }

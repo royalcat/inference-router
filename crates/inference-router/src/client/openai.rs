@@ -21,6 +21,7 @@ use serde_json::Value;
 
 use crate::catalog::{ProviderConfig, ProviderKind};
 use crate::client::ProviderClient;
+use crate::client::idle::IdleTimeout;
 use crate::client::media::{
     MediaFetchOptions, MediaInliner, ProviderFile, ProviderFiles, filename_from_disposition,
     read_body_limited, validate_file_id,
@@ -32,6 +33,7 @@ pub struct OpenAiCompatibleClient {
     headers: HeaderMap,
     http: reqwest::Client,
     include_usage: bool,
+    stream_idle: Option<Duration>,
     media: Option<MediaInliner>,
 }
 
@@ -61,6 +63,10 @@ impl OpenAiCompatibleClient {
             .map_err(|error| {
                 ApiError::internal(format!("could not build upstream client: {error}"))
             })?;
+        let stream_idle = config
+            .stream_idle_timeout_ms
+            .filter(|value| *value > 0)
+            .map(Duration::from_millis);
         let media = if config.inline_media {
             Some(MediaInliner::new(media_options)?)
         } else {
@@ -72,6 +78,7 @@ impl OpenAiCompatibleClient {
             headers,
             http,
             include_usage: true,
+            stream_idle,
             media,
         })
     }
@@ -178,7 +185,7 @@ impl ProviderClient for OpenAiCompatibleClient {
         if !response.status().is_success() {
             return Err(self.error_from_response(response).await);
         }
-        Ok(Box::pin(OpenAiSseStream::new(response)))
+        Ok(Box::pin(OpenAiSseStream::new(response, self.stream_idle)))
     }
 
     async fn embeddings(
@@ -332,6 +339,7 @@ type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Sen
 
 struct OpenAiSseStream {
     inner: ByteStream,
+    idle: IdleTimeout,
     buffer: String,
     pending: VecDeque<ChatEvent>,
     started: bool,
@@ -342,9 +350,10 @@ struct OpenAiSseStream {
 }
 
 impl OpenAiSseStream {
-    fn new(response: reqwest::Response) -> Self {
+    fn new(response: reqwest::Response, stream_idle: Option<Duration>) -> Self {
         Self {
             inner: Box::pin(response.bytes_stream()),
+            idle: IdleTimeout::new(stream_idle),
             buffer: String::new(),
             pending: VecDeque::new(),
             started: false,
@@ -430,6 +439,7 @@ impl Stream for OpenAiSseStream {
             }
             match self.inner.as_mut().poll_next(cx) {
                 Poll::Ready(Some(Ok(bytes))) => {
+                    self.idle.reset();
                     self.buffer.push_str(&String::from_utf8_lossy(&bytes));
                     self.drain_lines();
                 }
@@ -449,7 +459,15 @@ impl Stream for OpenAiSseStream {
                         self.pending.push_back(ChatEvent::Done);
                     }
                 }
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    if self.idle.poll_expired(cx).is_ready() {
+                        self.done = true;
+                        return Poll::Ready(Some(Err(ApiError::timeout(
+                            "upstream chat stream was idle for too long",
+                        ))));
+                    }
+                    return Poll::Pending;
+                }
             }
         }
     }

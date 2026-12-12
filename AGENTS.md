@@ -162,7 +162,13 @@ docs/                    architecture, compatibility, ADRs
   workers. It owns timeout, observer calls, usage aggregation and response-body
   capture. `Limits.request_timeout = None` disables the service timeout;
   `Limits::default()` is 600 s. `CallContext.deadline` still applies when set.
-  `Limits.stream_idle_timeout` is configured but not currently enforced.
+  `Limits.stream_idle_timeout` is the host-wide default for router provider
+  streams; the provider clients enforce it (per-provider override on
+  `providers.stream_idle_timeout_ms`). `InferenceService` itself does not apply
+  an idle deadline to arbitrary engines.
+- A cancelled non-streaming call (client disconnect, aborted task) still reports
+  `on_finish` with status 499 through the service's cancellation-safe guard. A
+  dropped chat stream already did this through `ObservedStream::drop`.
 - `ChatRequest.model` is required and exact-matches a served `ModelCard`. Do not
   add optional-model or arbitrary-alias matching; a host that wants an alias
   registers another card/virtual model.
@@ -278,7 +284,7 @@ INFERENCE_MCP_ENABLED=true
 INFERENCE_MCP_ALLOWED_HOSTS=host:port,...    # optional Host allowlist
 INFERENCE_MCP_ALLOWED_ORIGINS=https://...    # optional browser origins
 INFERENCE_REQUEST_TIMEOUT_SECS=600           # 0 disables
-INFERENCE_STREAM_IDLE_TIMEOUT_SECS=300       # configured, not enforced yet
+INFERENCE_STREAM_IDLE_TIMEOUT_SECS=300       # provider stream idle default; 0 disables
 INFERENCE_MAX_BODY_BYTES=33554432
 INFERENCE_FILES_MAX_BODY_BYTES=...           # optional /v1/files cap, 0 disables
 INFERENCE_MEDIA_FETCH_ALLOW_PRIVATE=false    # provider media inlining
@@ -421,6 +427,28 @@ Known native-Ollama fidelity limits:
 - Tests: `crates/inference-router/tests/media.rs` covers conversion, dedupe,
   disabled passthrough, private-address blocking, size limits and MIME checks.
 
+## Provider stream idle timeout
+
+- `providers.stream_idle_timeout_ms` bounds a streaming response that stops
+  sending bytes. `NULL` inherits `INFERENCE_STREAM_IDLE_TIMEOUT_SECS` (default
+  300 s), `0` disables the deadline for that provider and a positive value is
+  milliseconds. The REST/MCP field is `stream_idle_timeout_ms`;
+  `clear_stream_idle_timeout` resets it to the host default.
+- Enforcement lives in the provider clients (`client/idle.rs` wraps
+  `response.bytes_stream()` in `OpenAiSseStream` and `NdjsonStream`). The timer
+  resets on any received chunk, including SSE comments, so provider keepalives
+  do not trip it. Expiry returns `ApiError::timeout` (504) and finalizes the
+  request.
+- The reqwest total `timeout_ms` still caps the whole response body; a long
+  generation with continuous tokens needs that raised separately.
+- `ProviderConfig.stream_idle_timeout_ms` is the resolved value: library hosts
+  get `None` from `ProviderConfig::new` and can opt in with
+  `with_stream_idle_timeout_ms`. `load_catalog` resolves the database NULL
+  against the host default, and `ReloadableEngine` keeps the default across
+  catalog reloads.
+- Tests: `crates/inference-router/tests/stream_idle.rs` covers an OpenAI SSE
+  stall, an Ollama NDJSON stall and chunks resetting the deadline.
+
 ## Batch
 
 - Wire contract is OpenAI file batches. JSONL item:
@@ -528,7 +556,10 @@ Known native-Ollama fidelity limits:
   virtual models only. Providers, models and deployments are managed on the
   admin-only `/routing` page. The admin page has provider, virtual-model and
   deployment sections with their create modals; editing stays on dedicated
-  pages.
+  pages. The provider table has an inline stream-idle field
+  (`POST /routing/providers/stream-idle-timeout`): blank restores the host
+  default, `0` disables and a positive value is milliseconds. The add-provider
+  modal carries the same field.
 - Models and deployments are edited on dedicated pages:
   `/routing/models/edit?model=...` and
   `/routing/deployments/edit?id=...`. The model id is a query parameter because
@@ -557,7 +588,9 @@ Known native-Ollama fidelity limits:
   render; the script replaces that element's text, so keep such elements empty
   inside. `live.rs` drops tokens with `log_mode=off` and keeps the registry in
   memory only, which is why live rows only reflect requests handled by this
-  process (the project is single-instance).
+  process (the project is single-instance). A restart starts with an empty
+  registry; the service's cancellation guard reports a 499 finish when a
+  handler or task is dropped, so abandoned calls do not leave rows behind.
 - Live updates depend on `RuntimeLayer` in `ui::router_with_assets` and
   `topcoat::runtime::script()` in the layout. Removing the script leaves
   `/requests` as a static snapshot with a `connecting` badge; `RuntimeLayer`
@@ -672,8 +705,9 @@ non-root. Turso data is `/data/router.db` in the `server-turso` profile.
 - OIDC full-flow integration test against a real IdP.
 - OpenAI Responses API.
 - Native Ollama tool-call ID fidelity and mid-stream error surfacing.
-- `Limits.stream_idle_timeout` / `INFERENCE_STREAM_IDLE_TIMEOUT_SECS` is wired into
-  configuration but not enforced by the service or the axum streams.
+- A downstream that stops reading is never polled, so neither the provider idle
+  deadline nor the reqwest total timeout can fire; only a disconnect or restart
+  clears such a live entry. This is the remaining live-row leak path.
 - Native Ollama: default `:latest` tag resolution, prompt-less "load model"
   semantics, and embed timing metrics are not implemented.
 - SystemOne request-envelope validation (required `model`/`state`, nonempty

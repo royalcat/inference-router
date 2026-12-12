@@ -61,9 +61,10 @@ pub struct CallOutcome {
 /// Host hook for request logs, metrics and per-token accounting.
 ///
 /// The service calls [`on_start`](Self::on_start) once a request passed
-/// validation and is about to reach the engine, then awaits
-/// [`on_finish`](Self::on_finish) on non-streaming paths or spawns it when a
-/// stream ends so a slow database does not hold the response open.
+/// validation and is about to reach the engine, then [`on_finish`](Self::on_finish)
+/// on every path. A cancellation-safe guard reports a `499` finish when the
+/// caller is dropped, and streams spawn the finish when they end or are
+/// dropped so a slow database does not hold the response open.
 #[async_trait]
 pub trait ApiObserver: Send + Sync {
     /// Called when a request is about to run. Hosts use this to show in-flight
@@ -174,11 +175,26 @@ impl InferenceService {
         &self,
         request: ChatRequest,
         context: CallContext,
-    ) -> Result<ChatStream, ApiError> {
-        self.validate_chat(&request, &context)?;
-        self.observe_start("chat", &request.model, &context).await;
-        self.with_timeout(self.engine.chat(request, context.clone()), &context)
+        started: Instant,
+    ) -> Result<(ChatStream, CallGuard), ApiError> {
+        let model = request.model.clone();
+        if let Err(error) = self.validate_chat(&request, &context) {
+            self.record_error("chat", &model, &context, started, &error)
+                .await;
+            return Err(error);
+        }
+        let guard = CallGuard::new(self.observer.clone(), &context, "chat", &model, started);
+        self.observe_start("chat", &model, &context).await;
+        match self
+            .with_timeout(self.engine.chat(request, context.clone()), &context)
             .await
+        {
+            Ok(stream) => Ok((stream, guard)),
+            Err(error) => {
+                guard.finish_error(&error).await;
+                Err(error)
+            }
+        }
     }
 
     /// Returns an observed stream. The observer fires when the stream ends or
@@ -190,13 +206,15 @@ impl InferenceService {
     ) -> Result<ChatStream, ApiError> {
         let started = Instant::now();
         let model = request.model.clone();
-        match self.chat_raw(request, context.clone()).await {
-            Ok(stream) => Ok(self.observe_stream(stream, context, model, started)),
-            Err(error) => {
-                self.record_error("chat", &model, &context, started, &error)
-                    .await;
-                Err(error)
+        match self.chat_raw(request, context.clone(), started).await {
+            Ok((stream, guard)) => {
+                // The observed stream owns the finish from here; without the
+                // hand-off its guard would report a cancellation on drop.
+                guard.disarm();
+                Ok(self.observe_stream(stream, context, model, started))
             }
+            // `chat_raw` already reported the failure through the observer.
+            Err(error) => Err(error),
         }
     }
 
@@ -207,36 +225,28 @@ impl InferenceService {
         context: CallContext,
     ) -> Result<ChatResponse, ApiError> {
         let started = Instant::now();
-        let model = request.model.clone();
-        let stream = match self.chat_raw(request.clone(), context.clone()).await {
-            Ok(stream) => stream,
-            Err(error) => {
-                self.record_error("chat", &model, &context, started, &error)
-                    .await;
-                return Err(error);
-            }
+        let (stream, guard) = match self
+            .chat_raw(request.clone(), context.clone(), started)
+            .await
+        {
+            Ok(started_call) => started_call,
+            Err(error) => return Err(error),
         };
         let first_token = Instant::now().saturating_duration_since(started);
         match aggregate_chat(stream, &request).await {
             Ok(response) => {
-                let outcome = CallOutcome {
-                    operation: "chat".to_string(),
-                    model,
-                    status: 200,
-                    usage: response.usage.clone(),
-                    error: None,
-                    latency: started.elapsed(),
-                    first_token: Some(first_token),
-                    cancelled: false,
-                    bytes_out: 0,
-                    response_body: serde_json::to_value(&response).ok(),
-                };
-                self.observe(&context, outcome).await;
+                guard
+                    .finish(Finish {
+                        usage: response.usage.clone(),
+                        first_token: Some(first_token),
+                        response_body: serde_json::to_value(&response).ok(),
+                        ..Finish::default()
+                    })
+                    .await;
                 Ok(response)
             }
             Err(error) => {
-                self.record_error("chat", &model, &context, started, &error)
-                    .await;
+                guard.finish_error(&error).await;
                 Err(error)
             }
         }
@@ -255,6 +265,13 @@ impl InferenceService {
                 "model {model} does not support embeddings"
             )));
         }
+        let guard = CallGuard::new(
+            self.observer.clone(),
+            &context,
+            "embeddings",
+            &model,
+            started,
+        );
         self.observe_start("embeddings", &model, &context).await;
         match self
             .with_timeout(self.engine.embeddings(request, context.clone()), &context)
@@ -264,24 +281,17 @@ impl InferenceService {
                 if let Some(usage) = &mut response.usage {
                     usage.normalise();
                 }
-                let outcome = CallOutcome {
-                    operation: "embeddings".to_string(),
-                    model,
-                    status: 200,
-                    usage: response.usage.clone(),
-                    error: None,
-                    latency: started.elapsed(),
-                    first_token: None,
-                    cancelled: false,
-                    bytes_out: 0,
-                    response_body: serde_json::to_value(&response).ok(),
-                };
-                self.observe(&context, outcome).await;
+                guard
+                    .finish(Finish {
+                        usage: response.usage.clone(),
+                        response_body: serde_json::to_value(&response).ok(),
+                        ..Finish::default()
+                    })
+                    .await;
                 Ok(response)
             }
             Err(error) => {
-                self.record_error("embeddings", &model, &context, started, &error)
-                    .await;
+                guard.finish_error(&error).await;
                 Err(error)
             }
         }
@@ -306,6 +316,13 @@ impl InferenceService {
                 "model {model} does not support decisions"
             )));
         }
+        let guard = CallGuard::new(
+            self.observer.clone(),
+            &context,
+            "decisions",
+            &model,
+            started,
+        );
         self.observe_start("decisions", &model, &context).await;
         match self
             .with_timeout(self.engine.decide(request, context.clone()), &context)
@@ -318,24 +335,17 @@ impl InferenceService {
                 if let Some(usage) = &mut response.usage {
                     usage.normalise();
                 }
-                let outcome = CallOutcome {
-                    operation: "decisions".to_string(),
-                    model,
-                    status: 200,
-                    usage: response.usage.clone(),
-                    error: None,
-                    latency: started.elapsed(),
-                    first_token: None,
-                    cancelled: false,
-                    bytes_out: 0,
-                    response_body: serde_json::to_value(&response).ok(),
-                };
-                self.observe(&context, outcome).await;
+                guard
+                    .finish(Finish {
+                        usage: response.usage.clone(),
+                        response_body: serde_json::to_value(&response).ok(),
+                        ..Finish::default()
+                    })
+                    .await;
                 Ok(response)
             }
             Err(error) => {
-                self.record_error("decisions", &model, &context, started, &error)
-                    .await;
+                guard.finish_error(&error).await;
                 Err(error)
             }
         }
@@ -413,6 +423,136 @@ impl InferenceService {
             response_text: String::new(),
             finished: false,
         })
+    }
+}
+
+/// One finished request's non-identity fields.
+///
+/// The guard supplies operation, model and latency; the caller only describes
+/// how the call ended.
+struct Finish {
+    status: u16,
+    usage: Option<Usage>,
+    error: Option<ApiError>,
+    first_token: Option<Duration>,
+    cancelled: bool,
+    bytes_out: u64,
+    response_body: Option<Value>,
+}
+
+impl Default for Finish {
+    fn default() -> Self {
+        Self {
+            status: 200,
+            usage: None,
+            error: None,
+            first_token: None,
+            cancelled: false,
+            bytes_out: 0,
+            response_body: None,
+        }
+    }
+}
+
+/// A started call whose finish has not been reported yet.
+///
+/// Non-streaming handlers and the pre-stream phase of a chat call hold this
+/// guard across their awaits. If the caller is dropped — a client disconnect,
+/// an aborted request, a cancelled task — `Drop` reports a cancelled finish in
+/// the background, so the observer's in-flight entry and accounting cannot
+/// leak until the next restart. Streaming hands the finish to
+/// [`ObservedStream`] and disarms the guard.
+struct CallGuard {
+    observer: Option<Arc<dyn ApiObserver>>,
+    context: CallContext,
+    operation: &'static str,
+    model: String,
+    started: Instant,
+    finished: bool,
+}
+
+impl CallGuard {
+    fn new(
+        observer: Option<Arc<dyn ApiObserver>>,
+        context: &CallContext,
+        operation: &'static str,
+        model: &str,
+        started: Instant,
+    ) -> Self {
+        Self {
+            observer,
+            context: context.clone(),
+            operation,
+            model: model.to_string(),
+            started,
+            finished: false,
+        }
+    }
+
+    /// Reports the final outcome. The guard is marked done before the observer
+    /// is awaited, so cancelling the database write cannot also report a
+    /// cancelled finish.
+    async fn finish(mut self, finish: Finish) {
+        self.finished = true;
+        let Some(observer) = self.observer.take() else {
+            return;
+        };
+        let outcome = self.outcome(finish);
+        observer.on_finish(&self.context, outcome).await;
+    }
+
+    async fn finish_error(self, error: &ApiError) {
+        let finish = Finish {
+            status: error.status,
+            error: Some(error.clone()),
+            cancelled: error.kind == crate::error::ErrorKind::Cancelled,
+            ..Finish::default()
+        };
+        self.finish(finish).await;
+    }
+
+    /// Stops tracking without reporting; another owner reports the finish.
+    fn disarm(mut self) {
+        self.finished = true;
+    }
+
+    fn outcome(&self, finish: Finish) -> CallOutcome {
+        CallOutcome {
+            operation: self.operation.to_string(),
+            model: self.model.clone(),
+            status: finish.status,
+            usage: finish.usage,
+            error: finish.error,
+            latency: self.started.elapsed(),
+            first_token: finish.first_token,
+            cancelled: finish.cancelled,
+            bytes_out: finish.bytes_out,
+            response_body: finish.response_body,
+        }
+    }
+}
+
+impl Drop for CallGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        let Some(observer) = self.observer.take() else {
+            return;
+        };
+        let outcome = self.outcome(Finish {
+            status: 499,
+            cancelled: true,
+            ..Finish::default()
+        });
+        let context = self.context.clone();
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn(async move {
+            observer.on_finish(&context, outcome).await;
+        });
     }
 }
 
@@ -518,8 +658,11 @@ pub fn attribute_bool(context: &CallContext, key: &str) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use async_trait::async_trait;
     use futures_util::stream;
+    use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
     use super::*;
     use crate::types::{Message, ModelCard};
@@ -568,6 +711,111 @@ mod tests {
             messages: vec![Message::user("hi")],
             ..ChatRequest::default()
         }
+    }
+
+    struct RecordingObserver {
+        finished: UnboundedSender<CallOutcome>,
+        started: Option<UnboundedSender<()>>,
+    }
+
+    #[async_trait]
+    impl ApiObserver for RecordingObserver {
+        async fn on_start(&self, _context: &CallContext, _operation: &str, _model: &str) {
+            if let Some(started) = &self.started {
+                let _ = started.send(());
+            }
+        }
+
+        async fn on_finish(&self, _context: &CallContext, outcome: CallOutcome) {
+            let _ = self.finished.send(outcome);
+        }
+    }
+
+    fn recording_service(
+        delay: Duration,
+    ) -> (
+        InferenceService,
+        UnboundedReceiver<CallOutcome>,
+        UnboundedReceiver<()>,
+    ) {
+        let (finished, outcomes) = unbounded_channel();
+        let (started, starts) = unbounded_channel();
+        let observer = RecordingObserver {
+            finished,
+            started: Some(started),
+        };
+        (
+            slow_service(delay, None).with_observer(Arc::new(observer)),
+            outcomes,
+            starts,
+        )
+    }
+
+    #[tokio::test]
+    async fn aborting_chat_complete_reports_a_cancelled_finish() {
+        let (service, mut outcomes, mut starts) = recording_service(Duration::from_secs(30));
+        let handle = tokio::spawn(async move {
+            service
+                .chat_complete(slow_request(), CallContext::new())
+                .await
+        });
+        starts.recv().await.expect("request should start");
+        handle.abort();
+        let _ = handle.await;
+        let outcome = tokio::time::timeout(Duration::from_secs(1), outcomes.recv())
+            .await
+            .expect("finish should be reported")
+            .expect("outcome");
+        assert_eq!(outcome.status, 499);
+        assert!(outcome.cancelled);
+        assert!(outcomes.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn completed_chat_reports_one_success() {
+        let (service, mut outcomes, _starts) = recording_service(Duration::ZERO);
+        let response = service
+            .chat_complete(slow_request(), CallContext::new())
+            .await
+            .expect("request");
+        assert_eq!(response.model, "slow");
+        let outcome = outcomes.recv().await.expect("outcome");
+        assert_eq!(outcome.status, 200);
+        assert!(!outcome.cancelled);
+        assert!(outcomes.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn dropping_a_chat_stream_reports_one_cancelled_finish() {
+        let (service, mut outcomes, _starts) = recording_service(Duration::ZERO);
+        let stream = service
+            .chat(slow_request(), CallContext::new())
+            .await
+            .expect("stream");
+        drop(stream);
+        let outcome = tokio::time::timeout(Duration::from_secs(1), outcomes.recv())
+            .await
+            .expect("finish should be reported")
+            .expect("outcome");
+        assert_eq!(outcome.status, 499);
+        assert!(outcome.cancelled);
+        assert!(outcomes.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn validation_failures_are_recorded_once() {
+        let (service, mut outcomes, _starts) = recording_service(Duration::ZERO);
+        let mut request = slow_request();
+        request.model = "missing".to_string();
+        assert!(
+            service
+                .chat_complete(request, CallContext::new())
+                .await
+                .is_err()
+        );
+        let outcome = outcomes.recv().await.expect("outcome");
+        assert_eq!(outcome.status, 404);
+        assert!(outcomes.try_recv().is_err());
     }
 
     #[tokio::test(start_paused = true)]

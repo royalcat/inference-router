@@ -93,6 +93,9 @@ struct ProviderCreateInput {
     base_url: String,
     api_key: Option<String>,
     timeout_ms: Option<i32>,
+    /// Per-provider stream idle deadline in ms: 0 disables it, omit to inherit
+    /// INFERENCE_STREAM_IDLE_TIMEOUT_SECS.
+    stream_idle_timeout_ms: Option<i32>,
     enabled: Option<bool>,
     inline_media: Option<bool>,
 }
@@ -106,6 +109,10 @@ struct ProviderUpdateInput {
     api_key: Option<String>,
     clear_api_key: Option<bool>,
     timeout_ms: Option<i32>,
+    /// Per-provider stream idle deadline in ms: 0 disables it.
+    stream_idle_timeout_ms: Option<i32>,
+    /// Reset the provider to the host-wide stream idle default.
+    clear_stream_idle_timeout: Option<bool>,
     enabled: Option<bool>,
     inline_media: Option<bool>,
 }
@@ -308,6 +315,7 @@ impl RouterHandler {
                     base_url: input.base_url,
                     api_key: input.api_key,
                     timeout_ms: input.timeout_ms,
+                    stream_idle_timeout_ms: input.stream_idle_timeout_ms,
                     enabled: input.enabled,
                     inline_media: input.inline_media,
                 },
@@ -319,7 +327,7 @@ impl RouterHandler {
 
     #[tool(
         name = "update_provider",
-        description = "Update a provider. Set clear_api_key to remove the stored key. inline_media fetches remote media and sends base64 upstream.",
+        description = "Update a provider. Set clear_api_key to remove the stored key. stream_idle_timeout_ms bounds silent streams per provider (0 disables, clear_stream_idle_timeout restores the host default). inline_media fetches remote media and sends base64 upstream.",
         annotations(destructive_hint = false, idempotent_hint = true)
     )]
     async fn update_provider(
@@ -341,6 +349,8 @@ impl RouterHandler {
                     api_key: input.api_key,
                     clear_api_key: input.clear_api_key,
                     timeout_ms: input.timeout_ms,
+                    stream_idle_timeout_ms: input.stream_idle_timeout_ms,
+                    clear_stream_idle_timeout: input.clear_stream_idle_timeout,
                     enabled: input.enabled,
                     inline_media: input.inline_media,
                 },

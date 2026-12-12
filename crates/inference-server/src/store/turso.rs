@@ -179,6 +179,17 @@ impl Store for TursoStore {
             )
             .await?;
         }
+        if !migration_applied(&conn, 4).await? {
+            conn.execute_batch(include_str!(
+                "../../migrations/turso/0004_provider_stream_idle_timeout.sql"
+            ))
+            .await?;
+            conn.execute(
+                "insert or ignore into schema_migrations (version, applied_at) values (4, ?1)",
+                params![now()],
+            )
+            .await?;
+        }
         Ok(())
     }
 
@@ -755,7 +766,7 @@ impl Store for TursoStore {
         let conn = self.conn()?;
         let mut rows = conn
             .query(
-                "select id,name,kind,base_url,api_key_ciphertext,headers,timeout_ms,enabled,inline_media,created_at from providers order by name",
+                "select id,name,kind,base_url,api_key_ciphertext,headers,timeout_ms,stream_idle_timeout_ms,enabled,inline_media,created_at from providers order by name",
                 (),
             )
             .await?;
@@ -770,9 +781,10 @@ impl Store for TursoStore {
                 api_key_ciphertext: opt_blob(&row, 4)?,
                 headers: json(&row, 5)?,
                 timeout_ms: opt_integer(&row, 6)?.map(|value| value as i32),
-                enabled: boolean(&row, 7)?,
-                inline_media: boolean(&row, 8)?,
-                created_at: ts(integer(&row, 9)?)?,
+                stream_idle_timeout_ms: opt_integer(&row, 7)?.map(|value| value as i32),
+                enabled: boolean(&row, 8)?,
+                inline_media: boolean(&row, 9)?,
+                created_at: ts(integer(&row, 10)?)?,
             });
         }
         Ok(records)
@@ -782,7 +794,7 @@ impl Store for TursoStore {
         let conn = self.conn()?;
         let mut rows = conn
             .query(
-                "select id,name,kind,base_url,api_key_ciphertext,headers,timeout_ms,enabled,inline_media,created_at from providers where id=?1",
+                "select id,name,kind,base_url,api_key_ciphertext,headers,timeout_ms,stream_idle_timeout_ms,enabled,inline_media,created_at from providers where id=?1",
                 params![id.to_string()],
             )
             .await?;
@@ -795,7 +807,7 @@ impl Store for TursoStore {
     async fn insert_provider(&self, record: &ProviderRecord) -> StoreResult<()> {
         let conn = self.conn()?;
         conn.execute(
-            "insert into providers (id,name,kind,base_url,api_key_ciphertext,headers,timeout_ms,enabled,inline_media,created_at,updated_at) values (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)",
+            "insert into providers (id,name,kind,base_url,api_key_ciphertext,headers,timeout_ms,stream_idle_timeout_ms,enabled,inline_media,created_at,updated_at) values (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?11)",
             params![
                 record.id.to_string(),
                 record.name.clone(),
@@ -804,6 +816,7 @@ impl Store for TursoStore {
                 record.api_key_ciphertext.clone(),
                 json_text(&record.headers)?,
                 record.timeout_ms,
+                record.stream_idle_timeout_ms,
                 record.enabled,
                 record.inline_media,
                 record.created_at.unix_timestamp()
@@ -817,7 +830,7 @@ impl Store for TursoStore {
         let conn = self.conn()?;
         let affected = conn
             .execute(
-                "update providers set name=?2,kind=?3,base_url=?4,api_key_ciphertext=?5,headers=?6,timeout_ms=?7,enabled=?8,inline_media=?9,updated_at=?10 where id=?1",
+                "update providers set name=?2,kind=?3,base_url=?4,api_key_ciphertext=?5,headers=?6,timeout_ms=?7,stream_idle_timeout_ms=?8,enabled=?9,inline_media=?10,updated_at=?11 where id=?1",
                 params![
                     record.id.to_string(),
                     record.name.clone(),
@@ -826,6 +839,7 @@ impl Store for TursoStore {
                     record.api_key_ciphertext.clone(),
                     json_text(&record.headers)?,
                     record.timeout_ms,
+                    record.stream_idle_timeout_ms,
                     record.enabled,
                     record.inline_media,
                     now()
@@ -1893,9 +1907,10 @@ fn provider_record(row: &Row) -> StoreResult<ProviderRecord> {
         api_key_ciphertext: opt_blob(row, 4)?,
         headers: json(row, 5)?,
         timeout_ms: opt_integer(row, 6)?.map(|value| value as i32),
-        enabled: boolean(row, 7)?,
-        inline_media: boolean(row, 8)?,
-        created_at: ts(integer(row, 9)?)?,
+        stream_idle_timeout_ms: opt_integer(row, 7)?.map(|value| value as i32),
+        enabled: boolean(row, 8)?,
+        inline_media: boolean(row, 9)?,
+        created_at: ts(integer(row, 10)?)?,
     })
 }
 

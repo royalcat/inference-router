@@ -25,6 +25,7 @@ use serde_json::{Map, Value, json};
 
 use crate::catalog::{ProviderConfig, ProviderKind};
 use crate::client::ProviderClient;
+use crate::client::idle::IdleTimeout;
 use crate::client::media::{MediaFetchOptions, MediaInliner};
 
 /// Upstream client for one native Ollama endpoint.
@@ -33,6 +34,7 @@ pub struct OllamaClient {
     api_key: String,
     headers: HeaderMap,
     http: reqwest::Client,
+    stream_idle: Option<Duration>,
     media: Option<MediaInliner>,
 }
 
@@ -62,6 +64,10 @@ impl OllamaClient {
             .map_err(|error| {
                 ApiError::internal(format!("could not build upstream client: {error}"))
             })?;
+        let stream_idle = config
+            .stream_idle_timeout_ms
+            .filter(|value| *value > 0)
+            .map(Duration::from_millis);
         let media = if config.inline_media {
             Some(MediaInliner::new(media_options)?)
         } else {
@@ -72,6 +78,7 @@ impl OllamaClient {
             api_key: config.api_key.clone(),
             headers,
             http,
+            stream_idle,
             media,
         })
     }
@@ -193,7 +200,7 @@ impl ProviderClient for OllamaClient {
         if !response.status().is_success() {
             return Err(self.error_from_response(response).await);
         }
-        Ok(Box::pin(NdjsonStream::new(response)))
+        Ok(Box::pin(NdjsonStream::new(response, self.stream_idle)))
     }
 
     async fn embeddings(
@@ -745,6 +752,7 @@ type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Sen
 
 struct NdjsonStream {
     inner: ByteStream,
+    idle: IdleTimeout,
     buffer: String,
     pending: VecDeque<ChatEvent>,
     started: bool,
@@ -755,9 +763,10 @@ struct NdjsonStream {
 }
 
 impl NdjsonStream {
-    fn new(response: reqwest::Response) -> Self {
+    fn new(response: reqwest::Response, stream_idle: Option<Duration>) -> Self {
         Self {
             inner: Box::pin(response.bytes_stream()),
+            idle: IdleTimeout::new(stream_idle),
             buffer: String::new(),
             pending: VecDeque::new(),
             started: false,
@@ -919,6 +928,7 @@ impl Stream for NdjsonStream {
             }
             match self.inner.as_mut().poll_next(cx) {
                 Poll::Ready(Some(Ok(bytes))) => {
+                    self.idle.reset();
                     self.buffer.push_str(&String::from_utf8_lossy(&bytes));
                     self.drain_lines();
                 }
@@ -947,7 +957,15 @@ impl Stream for NdjsonStream {
                         self.done = true;
                     }
                 }
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    if self.idle.poll_expired(cx).is_ready() {
+                        self.done = true;
+                        return Poll::Ready(Some(Err(ApiError::timeout(
+                            "upstream Ollama stream was idle for too long",
+                        ))));
+                    }
+                    return Poll::Pending;
+                }
             }
         }
     }

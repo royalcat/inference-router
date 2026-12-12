@@ -23,7 +23,7 @@ use crate::ui::components::{
     table_cell, table_head, table_header, table_row,
 };
 use crate::ui::icons::feather;
-use crate::ui::{WebApp, internal, manage_error, page_error, relative, thousands};
+use crate::ui::{WebApp, internal, manage_error, millis, page_error, relative, thousands};
 
 #[derive(Debug, Deserialize)]
 pub struct ProviderForm {
@@ -35,7 +35,16 @@ pub struct ProviderForm {
     #[serde(default)]
     timeout_ms: Option<i64>,
     #[serde(default)]
+    stream_idle_timeout_ms: Option<i64>,
+    #[serde(default)]
     inline_media: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct StreamIdleForm {
+    id: Uuid,
+    #[serde(default)]
+    stream_idle_timeout_ms: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -268,8 +277,22 @@ struct ProviderRow {
     inline_media: bool,
     has_key: bool,
     created_at: time::OffsetDateTime,
+    stream_idle_label: String,
+    stream_idle_value: String,
     next_state: &'static str,
     next_inline_media: &'static str,
+}
+
+/// Human label for the resolved per-provider stream idle deadline.
+fn stream_idle_label(value: Option<i32>, default_ms: Option<u64>) -> String {
+    match value {
+        None => match default_ms {
+            Some(ms) => format!("default ({})", millis(ms as i64)),
+            None => "default (off)".to_string(),
+        },
+        Some(0) => "off".to_string(),
+        Some(ms) => millis(ms as i64),
+    }
 }
 
 fn provider_tone(kind: &str) -> BadgeTone {
@@ -321,6 +344,11 @@ async fn page(cx: &Cx) -> Result<impl View> {
     let (model_auto_open, model_error) = modal_state(&error, "add-model");
     let (deployment_auto_open, deployment_error) = modal_state(&error, "add-deployment");
 
+    let default_stream_idle_ms = app
+        .config
+        .limits()
+        .stream_idle_timeout
+        .and_then(|duration| u64::try_from(duration.as_millis()).ok());
     let provider_records = app.store.list_providers().await.map_err(oops)?;
     let mut provider_names = std::collections::HashMap::new();
     let mut providers = Vec::with_capacity(provider_records.len());
@@ -335,6 +363,14 @@ async fn page(cx: &Cx) -> Result<impl View> {
             inline_media: provider.inline_media,
             has_key: provider.api_key_ciphertext.is_some(),
             created_at: provider.created_at,
+            stream_idle_label: stream_idle_label(
+                provider.stream_idle_timeout_ms,
+                default_stream_idle_ms,
+            ),
+            stream_idle_value: provider
+                .stream_idle_timeout_ms
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
             next_state: if provider.enabled { "false" } else { "true" },
             next_inline_media: if provider.inline_media {
                 "false"
@@ -463,6 +499,7 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                 table_head("API root")
                                 table_head("Key")
                                 table_head("Media")
+                                table_head("Stream idle")
                                 table_head("Created")
                                 table_head("Status")
                                 table_head(attrs: attributes! { class="text-right" }, "")
@@ -507,6 +544,35 @@ async fn page(cx: &Cx) -> Result<impl View> {
                                                     size: ButtonSize::Sm,
                                                     attrs: attributes! { type="submit" },
                                                     if provider.inline_media { "Disable" } else { "Enable" }
+                                                )
+                                            </form>
+                                        </div>
+                                    )
+                                    table_cell(
+                                        <div class="flex flex-col gap-1">
+                                            <span class="text-xs text-muted-foreground">
+                                                (provider.stream_idle_label.clone())
+                                            </span>
+                                            <form
+                                                class="flex items-center gap-1"
+                                                method="post"
+                                                action="/routing/providers/stream-idle-timeout"
+                                            >
+                                                <input type="hidden" name="id" value=(provider.id.to_string())>
+                                                <input
+                                                    class="input w-24"
+                                                    name="stream_idle_timeout_ms"
+                                                    type="number"
+                                                    min="0"
+                                                    max="86400000"
+                                                    placeholder="default"
+                                                    value=(provider.stream_idle_value.clone())
+                                                >
+                                                button(
+                                                    variant: ButtonVariant::Ghost,
+                                                    size: ButtonSize::Sm,
+                                                    attrs: attributes! { type="submit" },
+                                                    "Save"
                                                 )
                                             </form>
                                         </div>
@@ -797,6 +863,21 @@ async fn page(cx: &Cx) -> Result<impl View> {
                 <div>
                     <label class="label" for="provider-timeout">"Timeout in ms (optional)"</label>
                     <input class="input" id="provider-timeout" name="timeout_ms" type="number" min="1">
+                </div>
+                <div>
+                    <label class="label" for="provider-stream-idle">"Stream idle timeout in ms (optional)"</label>
+                    <input
+                        class="input"
+                        id="provider-stream-idle"
+                        name="stream_idle_timeout_ms"
+                        type="number"
+                        min="0"
+                        max="86400000"
+                        placeholder="Server default"
+                    >
+                    <p class="mt-1 text-xs text-muted-foreground">
+                        "Blank uses the server default; 0 disables the idle deadline."
+                    </p>
                 </div>
                 <div class="sm:col-span-2">
                     <label class="flex items-center gap-2 text-sm">
@@ -1536,6 +1617,10 @@ pub async fn create_provider(cx: &Cx, Form(form): Form<ProviderForm>) -> Result<
                     .timeout_ms
                     .filter(|value| *value > 0)
                     .map(|value| value as i32),
+                stream_idle_timeout_ms: form
+                    .stream_idle_timeout_ms
+                    .filter(|value| *value >= 0)
+                    .map(|value| value as i32),
                 enabled: Some(true),
                 inline_media: Some(form.inline_media.is_some()),
             },
@@ -1563,6 +1648,32 @@ pub async fn toggle_inline_media(cx: &Cx, Form(form): Form<InlineMediaForm>) -> 
                 ..UpdateProvider::default()
             },
         )
+        .await
+        .map_err(manage_error)?;
+    Err(see_other("/routing").into())
+}
+
+#[route(POST "/routing/providers/stream-idle-timeout")]
+pub async fn update_stream_idle_timeout(cx: &Cx, Form(form): Form<StreamIdleForm>) -> Result<()> {
+    let app = context::<WebApp>(cx);
+    let user = require_admin(cx, &app.store).await?;
+    let value = form.stream_idle_timeout_ms.trim();
+    let update = if value.is_empty() {
+        UpdateProvider {
+            clear_stream_idle_timeout: Some(true),
+            ..UpdateProvider::default()
+        }
+    } else {
+        let timeout_ms: i32 = value
+            .parse()
+            .map_err(|_| page_error("stream idle timeout must be a number of milliseconds"))?;
+        UpdateProvider {
+            stream_idle_timeout_ms: Some(timeout_ms),
+            ..UpdateProvider::default()
+        }
+    };
+    app.control
+        .update_provider(Actor::ui(Some(user.user_id)), form.id, update)
         .await
         .map_err(manage_error)?;
     Err(see_other("/routing").into())

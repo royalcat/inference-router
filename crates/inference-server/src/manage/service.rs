@@ -170,6 +170,7 @@ impl ControlPlane {
         let kind = validate_provider_kind(&input.kind)?;
         let base_url = validate_base_url(&input.base_url)?;
         let timeout_ms = validate_timeout(input.timeout_ms)?;
+        let stream_idle_timeout_ms = validate_stream_idle_timeout(input.stream_idle_timeout_ms)?;
         let api_key = input
             .api_key
             .as_deref()
@@ -186,6 +187,7 @@ impl ControlPlane {
             api_key_ciphertext: api_key,
             headers: json!({}),
             timeout_ms,
+            stream_idle_timeout_ms,
             enabled: input.enabled.unwrap_or(true),
             inline_media: input.inline_media.unwrap_or(false),
             created_at: OffsetDateTime::now_utc(),
@@ -227,6 +229,12 @@ impl ControlPlane {
         }
         if let Some(timeout_ms) = input.timeout_ms {
             record.timeout_ms = validate_timeout(Some(timeout_ms))?;
+        }
+        if input.clear_stream_idle_timeout.unwrap_or(false) {
+            record.stream_idle_timeout_ms = None;
+        } else if let Some(stream_idle_timeout_ms) = input.stream_idle_timeout_ms {
+            record.stream_idle_timeout_ms =
+                validate_stream_idle_timeout(Some(stream_idle_timeout_ms))?;
         }
         if let Some(enabled) = input.enabled {
             record.enabled = enabled;
@@ -933,6 +941,8 @@ pub struct CreateProvider {
     #[serde(default)]
     pub timeout_ms: Option<i32>,
     #[serde(default)]
+    pub stream_idle_timeout_ms: Option<i32>,
+    #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]
     pub inline_media: Option<bool>,
@@ -953,6 +963,10 @@ pub struct UpdateProvider {
     #[serde(default)]
     pub timeout_ms: Option<i32>,
     #[serde(default)]
+    pub stream_idle_timeout_ms: Option<i32>,
+    #[serde(default)]
+    pub clear_stream_idle_timeout: Option<bool>,
+    #[serde(default)]
     pub enabled: Option<bool>,
     #[serde(default)]
     pub inline_media: Option<bool>,
@@ -965,6 +979,7 @@ pub struct ProviderView {
     pub kind: String,
     pub base_url: String,
     pub timeout_ms: Option<i32>,
+    pub stream_idle_timeout_ms: Option<i32>,
     pub enabled: bool,
     pub inline_media: bool,
     pub has_api_key: bool,
@@ -979,6 +994,7 @@ impl From<ProviderRecord> for ProviderView {
             kind: record.kind,
             base_url: record.base_url,
             timeout_ms: record.timeout_ms,
+            stream_idle_timeout_ms: record.stream_idle_timeout_ms,
             enabled: record.enabled,
             inline_media: record.inline_media,
             has_api_key: record.api_key_ciphertext.is_some(),
@@ -1290,6 +1306,17 @@ fn validate_timeout(value: Option<i32>) -> Result<Option<i32>, ManageError> {
     match value {
         Some(value) if !(1..=MAX_TIMEOUT_MS).contains(&value) => Err(ManageError::invalid(
             "timeout_ms must be between 1 and 86400000",
+        )),
+        other => Ok(other),
+    }
+}
+
+/// `0` disables the per-provider stream idle deadline; `None` inherits the
+/// host default.
+fn validate_stream_idle_timeout(value: Option<i32>) -> Result<Option<i32>, ManageError> {
+    match value {
+        Some(value) if !(0..=MAX_TIMEOUT_MS).contains(&value) => Err(ManageError::invalid(
+            "stream_idle_timeout_ms must be between 0 and 86400000",
         )),
         other => Ok(other),
     }

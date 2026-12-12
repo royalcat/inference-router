@@ -439,7 +439,7 @@ impl Store for PostgresStore {
 
     async fn list_providers(&self) -> StoreResult<Vec<ProviderRecord>> {
         Ok(sqlx::query_as(
-            "select id,name,kind,base_url,api_key_ciphertext,headers,timeout_ms,enabled,inline_media,created_at from providers order by name",
+            "select id,name,kind,base_url,api_key_ciphertext,headers,timeout_ms,stream_idle_timeout_ms,enabled,inline_media,created_at from providers order by name",
         )
         .fetch_all(&self.pool)
         .await?)
@@ -447,7 +447,7 @@ impl Store for PostgresStore {
 
     async fn get_provider(&self, id: Uuid) -> StoreResult<Option<ProviderRecord>> {
         Ok(sqlx::query_as(
-            "select id,name,kind,base_url,api_key_ciphertext,headers,timeout_ms,enabled,inline_media,created_at from providers where id = $1",
+            "select id,name,kind,base_url,api_key_ciphertext,headers,timeout_ms,stream_idle_timeout_ms,enabled,inline_media,created_at from providers where id = $1",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -456,7 +456,7 @@ impl Store for PostgresStore {
 
     async fn insert_provider(&self, record: &ProviderRecord) -> StoreResult<()> {
         sqlx::query(
-            "insert into providers (id,name,kind,base_url,api_key_ciphertext,headers,timeout_ms,enabled,inline_media,created_at) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+            "insert into providers (id,name,kind,base_url,api_key_ciphertext,headers,timeout_ms,stream_idle_timeout_ms,enabled,inline_media,created_at) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
         )
         .bind(record.id)
         .bind(&record.name)
@@ -465,6 +465,7 @@ impl Store for PostgresStore {
         .bind(&record.api_key_ciphertext)
         .bind(&record.headers)
         .bind(record.timeout_ms)
+        .bind(record.stream_idle_timeout_ms)
         .bind(record.enabled)
         .bind(record.inline_media)
         .bind(record.created_at)
@@ -475,7 +476,7 @@ impl Store for PostgresStore {
 
     async fn update_provider(&self, record: &ProviderRecord) -> StoreResult<()> {
         let result = sqlx::query(
-            "update providers set name=$2, kind=$3, base_url=$4, api_key_ciphertext=$5, headers=$6, timeout_ms=$7, enabled=$8, inline_media=$9, updated_at=now() where id=$1",
+            "update providers set name=$2, kind=$3, base_url=$4, api_key_ciphertext=$5, headers=$6, timeout_ms=$7, stream_idle_timeout_ms=$8, enabled=$9, inline_media=$10, updated_at=now() where id=$1",
         )
         .bind(record.id)
         .bind(&record.name)
@@ -484,6 +485,7 @@ impl Store for PostgresStore {
         .bind(&record.api_key_ciphertext)
         .bind(&record.headers)
         .bind(record.timeout_ms)
+        .bind(record.stream_idle_timeout_ms)
         .bind(record.enabled)
         .bind(record.inline_media)
         .execute(&self.pool)

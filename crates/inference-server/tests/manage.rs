@@ -199,7 +199,8 @@ async fn management_token_auth_and_crud() {
             Some(json!({
                 "name": "fake",
                 "kind": "openai",
-                "base_url": "http://127.0.0.1:9/v1"
+                "base_url": "http://127.0.0.1:9/v1",
+                "stream_idle_timeout_ms": 120000
             })),
         ))
         .await
@@ -209,6 +210,7 @@ async fn management_token_auth_and_crud() {
     let provider_id = body["data"]["id"].as_str().unwrap().to_string();
     assert_eq!(body["data"]["name"], "fake");
     assert_eq!(body["data"]["inline_media"], false);
+    assert_eq!(body["data"]["stream_idle_timeout_ms"], 120000);
     assert!(body["data"].get("api_key_ciphertext").is_none());
 
     let response = f
@@ -218,13 +220,29 @@ async fn management_token_auth_and_crud() {
             "PATCH",
             &format!("/manage/v1/providers/{provider_id}"),
             &f.admin_token,
-            Some(json!({"inline_media": true})),
+            Some(json!({"inline_media": true, "stream_idle_timeout_ms": 0})),
         ))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_json(response).await;
     assert_eq!(body["data"]["inline_media"], true);
+    assert_eq!(body["data"]["stream_idle_timeout_ms"], 0);
+
+    let response = f
+        .app
+        .clone()
+        .oneshot(auth_request(
+            "PATCH",
+            &format!("/manage/v1/providers/{provider_id}"),
+            &f.admin_token,
+            Some(json!({"clear_stream_idle_timeout": true})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert!(body["data"]["stream_idle_timeout_ms"].is_null());
 
     let response = f
         .app

@@ -80,7 +80,7 @@ curl "$BASE/manage/v1/providers" -H "Authorization: Bearer $TOKEN"
 curl "$BASE/manage/v1/providers" \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"name":"rocket","kind":"openai","base_url":"http://127.0.0.1:8383/v1","inline_media":true}'
+  -d '{"name":"rocket","kind":"openai","base_url":"http://127.0.0.1:8383/v1","inline_media":true,"stream_idle_timeout_ms":600000}'
 
 curl "$BASE/manage/v1/models" \
   -H "Authorization: Bearer $TOKEN" \
@@ -98,6 +98,14 @@ resource. The last active administrator cannot be demoted or disabled. Provider
 API keys are encrypted at rest and are never returned; list responses expose
 only `has_api_key`. Providers expose `inline_media`: when true, the gateway
 fetches remote media and provider file ids and sends base64 upstream.
+
+Providers also expose `stream_idle_timeout_ms`, the per-provider deadline for a
+streaming response that stops sending data. On create, omit it to inherit
+`INFERENCE_STREAM_IDLE_TIMEOUT_SECS` (default 300 s). On update, omit it to keep
+the current value, send `0` to disable the deadline for that provider, a
+positive number of milliseconds to override it, or `clear_stream_idle_timeout:
+true` to restore the host default. The same fields are on the `create_provider`
+and `update_provider` MCP tools.
 
 ## MCP
 

@@ -181,6 +181,20 @@ loopback and private destinations unless `INFERENCE_MEDIA_FETCH_ALLOW_PRIVATE`
 is set, validates every redirect hop, and caps each asset at 20 MiB. Request
 logs keep the original URLs because the body is captured before routing.
 
+## Provider stream idle timeout
+
+The OpenAI-compatible and native Ollama clients wrap the upstream response body
+in an idle deadline (`client/idle.rs`). Every received chunk resets it, so SSE
+comments and other keepalives count as activity. When no chunk arrives within
+the deadline the stream fails with a 504.
+
+The deadline comes from `providers.stream_idle_timeout_ms`. `NULL` inherits
+`INFERENCE_STREAM_IDLE_TIMEOUT_SECS` (default 300 s), `0` disables it for that
+provider, and a positive value is milliseconds. The catalog loader resolves the
+value before building the provider client, and a catalog reload applies changes
+immediately. The reqwest total `timeout_ms` remains a separate hard cap on the
+whole response body.
+
 ## Topcoat and axum
 
 Topcoat 0.12 owns pages, sessions, CSRF cookie behavior, assets and the outer

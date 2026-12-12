@@ -29,6 +29,13 @@ pub struct ProviderConfig {
     pub headers: HashMap<String, String>,
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// Abort a streaming response when no chunk arrives for this long.
+    ///
+    /// `None` disables the idle deadline. The value is already resolved by the
+    /// host: a provider record without an explicit setting inherits the host
+    /// default.
+    #[serde(default)]
+    pub stream_idle_timeout_ms: Option<u64>,
     /// Fetch remote media and send it upstream as base64.
     #[serde(default)]
     pub inline_media: bool,
@@ -45,12 +52,18 @@ impl ProviderConfig {
             api_key: String::new(),
             headers: HashMap::new(),
             timeout_ms: None,
+            stream_idle_timeout_ms: None,
             inline_media: false,
         }
     }
 
     pub fn with_inline_media(mut self, inline_media: bool) -> Self {
         self.inline_media = inline_media;
+        self
+    }
+
+    pub fn with_stream_idle_timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.stream_idle_timeout_ms = Some(timeout_ms);
         self
     }
 
