@@ -113,6 +113,9 @@ fn delta_json(delta: &ChatDelta) -> serde_json::Value {
     if let Some(tool_calls) = &delta.tool_calls {
         object.insert("tool_calls".into(), serde_json::json!(tool_calls));
     }
+    for (key, value) in &delta.extra {
+        object.entry(key.clone()).or_insert_with(|| value.clone());
+    }
     serde_json::Value::Object(object)
 }
 
@@ -136,5 +139,53 @@ pub fn message_text(message: &Message) -> Option<&str> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::types::{ChatDelta, ChatRequest};
+
+    #[test]
+    fn chat_chunk_forwards_extra_delta_fields() {
+        let request = ChatRequest::default();
+        let mut response = ChatResponse::empty("public");
+        response.id = "chatcmpl-test".to_string();
+        response.created = 1;
+        let mut delta = ChatDelta {
+            reasoning: Some("thinking".to_string()),
+            ..ChatDelta::default()
+        };
+        delta.extra.insert(
+            "reasoning_details".to_string(),
+            json!([{"type": "reasoning.text", "text": "thinking"}]),
+        );
+        let event = ChatEvent::Delta { index: 0, delta };
+
+        let chunk = chat_chunk(&request, &response, &event).expect("chunk");
+        let delta = &chunk["choices"][0]["delta"];
+        assert_eq!(delta["reasoning"], "thinking");
+        assert_eq!(delta["reasoning_details"][0]["type"], "reasoning.text");
+    }
+
+    #[test]
+    fn known_delta_fields_win_over_extra_collisions() {
+        let request = ChatRequest::default();
+        let response = ChatResponse::empty("public");
+        let mut delta = ChatDelta {
+            content: Some("real".to_string()),
+            ..ChatDelta::default()
+        };
+        delta.extra.insert("content".to_string(), json!("forged"));
+        delta.extra.insert("vendor".to_string(), json!(1));
+        let event = ChatEvent::Delta { index: 0, delta };
+
+        let chunk = chat_chunk(&request, &response, &event).expect("chunk");
+        let delta = &chunk["choices"][0]["delta"];
+        assert_eq!(delta["content"], "real");
+        assert_eq!(delta["vendor"], 1);
     }
 }

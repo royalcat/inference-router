@@ -198,7 +198,14 @@ docs/                    architecture, compatibility, ADRs
   `CallContext.attributes`. Authentication reads `log_mode` from `api_tokens` on
   every request, so token logging changes take effect immediately; `off` still
   records usage buckets, skips the live row, and existing logs are never
-  rewritten.
+  rewritten. Streaming logs store the aggregated canonical `ChatResponse` from
+  `ResponseAccumulator` (content, reasoning, tool calls, finish reason, usage);
+  `aggregate_chat` shares that accumulator. Body redaction caps strings at
+  64 KiB.
+- Provider reasoning fields are normalized at the OpenAI-compatible upstream
+  boundary: `reasoning_content` becomes canonical `reasoning`, while other
+  vendor delta extras (such as `reasoning_details`) stay in `delta.extra`,
+  forward in `delta_json`, and merge into `Message.extra` in the accumulator.
 - Capabilities are filtered before policy. A video request only reaches a
   deployment that declares `video`; a tools request only reaches a deployment
   that declares `tools`.
@@ -685,8 +692,9 @@ non-root. Turso data is `/data/router.db` in the `server-turso` profile.
   rejected. A user without an `oidc_link` is resolved through userinfo and must
   already be an administrator to use management surfaces.
 - Provider credentials: ChaCha20-Poly1305 envelope with a master key.
-- Log modes: `off`, `metadata`, `bodies`; data URLs and long strings are
-  redacted before storage.
+- Log modes: `off`, `metadata`, `bodies`; data URLs and strings over 64 KiB are
+  redacted before storage. Streaming bodies are stored as the canonical
+  aggregated response, including reasoning and tool calls.
 - Request body limits: `INFERENCE_MAX_BODY_BYTES` (32 MiB default) globally,
   `INFERENCE_FILES_MAX_BODY_BYTES` for `/v1/files`; management API 2 MiB; MCP
   4 MiB (rmcp default). Do not reintroduce the old SystemOne 96 MiB claim; the

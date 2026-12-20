@@ -339,7 +339,7 @@ pub async fn detail(cx: &Cx) -> Result<impl View> {
             )
             body_card(
                 title: "Response body",
-                description: "Streaming chat responses are stored as aggregated content and capped for display.",
+                description: "Canonical response including content, reasoning and tool calls. Capped for display.",
                 body: response_body
             )
         </div>
@@ -391,7 +391,7 @@ async fn body_card(
 
 /// Pretty-print a stored JSON body with a display cap.
 fn pretty_body(value: &serde_json::Value) -> String {
-    const LIMIT: usize = 64 * 1024;
+    const LIMIT: usize = 256 * 1024;
     let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
     if text.len() <= LIMIT {
         return text;

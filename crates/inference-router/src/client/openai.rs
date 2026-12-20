@@ -337,6 +337,23 @@ struct OpenAiChunkChoice {
 
 type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>;
 
+/// Normalize provider-specific reasoning field names into canonical `reasoning`.
+///
+/// OpenAI-compatible servers commonly stream reasoning under `reasoning_content`
+/// (DeepSeek, vLLM, SGLang, llama.cpp) while the canonical dialect uses the
+/// OpenRouter-normalized `reasoning` string. Other vendor fields such as
+/// `reasoning_details` stay in `extra` and are forwarded unchanged.
+fn normalize_reasoning_alias(delta: &mut ChatDelta) {
+    if delta.reasoning.is_none()
+        && let Some(Value::String(text)) = delta.extra.get("reasoning_content")
+    {
+        delta.reasoning = Some(text.clone());
+    }
+    if delta.reasoning.is_some() {
+        delta.extra.remove("reasoning_content");
+    }
+}
+
 struct OpenAiSseStream {
     inner: ByteStream,
     idle: IdleTimeout,
@@ -378,7 +395,7 @@ impl OpenAiSseStream {
             self.pending.push_back(ChatEvent::Done);
             return;
         }
-        let Ok(chunk) = serde_json::from_str::<OpenAiChunk>(data) else {
+        let Ok(mut chunk) = serde_json::from_str::<OpenAiChunk>(data) else {
             return;
         };
         if !self.started {
@@ -393,12 +410,14 @@ impl OpenAiSseStream {
                 provider: chunk.provider.clone(),
             });
         }
-        for choice in &chunk.choices {
+        for choice in &mut chunk.choices {
+            normalize_reasoning_alias(&mut choice.delta);
             if choice.delta.content.is_some()
                 || choice.delta.reasoning.is_some()
                 || choice.delta.refusal.is_some()
                 || choice.delta.tool_calls.is_some()
                 || choice.delta.role.is_some()
+                || !choice.delta.extra.is_empty()
             {
                 self.pending.push_back(ChatEvent::Delta {
                     index: choice.index,
@@ -478,6 +497,56 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn reasoning_content_is_normalized_to_canonical_reasoning() {
+        let mut delta = ChatDelta {
+            extra: [
+                ("reasoning_content".to_string(), json!("pondering")),
+                (
+                    "reasoning_details".to_string(),
+                    json!([{"type": "reasoning.text"}]),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..ChatDelta::default()
+        };
+        normalize_reasoning_alias(&mut delta);
+        assert_eq!(delta.reasoning.as_deref(), Some("pondering"));
+        assert!(!delta.extra.contains_key("reasoning_content"));
+        assert!(delta.extra.contains_key("reasoning_details"));
+    }
+
+    #[test]
+    fn existing_reasoning_wins_over_reasoning_content() {
+        let mut delta = ChatDelta {
+            reasoning: Some("canonical".to_string()),
+            extra: [("reasoning_content".to_string(), json!("legacy"))]
+                .into_iter()
+                .collect(),
+            ..ChatDelta::default()
+        };
+        normalize_reasoning_alias(&mut delta);
+        assert_eq!(delta.reasoning.as_deref(), Some("canonical"));
+        assert!(delta.extra.is_empty());
+    }
+
+    #[test]
+    fn non_string_reasoning_content_stays_in_extra() {
+        let mut delta = ChatDelta {
+            extra: [("reasoning_content".to_string(), json!({"parts": ["a"]}))]
+                .into_iter()
+                .collect(),
+            ..ChatDelta::default()
+        };
+        normalize_reasoning_alias(&mut delta);
+        assert!(delta.reasoning.is_none());
+        assert_eq!(
+            delta.extra.get("reasoning_content"),
+            Some(&json!({"parts": ["a"]}))
+        );
+    }
 
     #[test]
     fn systemone_usage_is_read_from_input_and_output_tokens() {

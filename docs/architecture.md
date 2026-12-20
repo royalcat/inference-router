@@ -214,7 +214,8 @@ discovered by `module_router!()`; they are registered in `ui::router_with_assets
   the Tokens page or through the management API/MCP and apply to new requests.
   The UI request explorer is owner-scoped and links to a metadata/body detail
   page when the token captured bodies.
-- Data URLs and long strings are redacted from stored bodies.
+- Data URLs and body strings over 64 KiB are redacted from stored bodies;
+  streaming responses are stored as the aggregated canonical response.
 - Body limits, timeouts, capability filtering and token model allowlists.
 - Audit log for admin actions and token lifecycle.
 

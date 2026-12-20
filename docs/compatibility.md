@@ -43,8 +43,13 @@ one-time fixes over compatibility code. See
   them; the gateway does not fabricate them. `template` and `suffix` are still
   accepted and ignored. `options.num_ctx` is forwarded only to native Ollama
   deployments; providers whose API does not define it ignore it.
-- Streaming request body logs reconstruct text only; tool-call and reasoning
-  deltas are not reassembled.
+- Streaming response body logs store the aggregated canonical response
+  (content, reasoning, tool calls, finish reason and usage). Provider reasoning
+  aliases such as `reasoning_content` normalize to canonical `reasoning`, and
+  vendor delta extras such as `reasoning_details` are forwarded and preserved
+  in `Message.extra`.
+- Anthropic `/v1/messages` responses do not project reasoning/thinking blocks,
+  and native Ollama requests still ignore the top-level `think` field.
 - Anthropic `stop_sequence` is not carried in the canonical response.
 - Tool-call streaming is sequential; interleaved indices are not reopened.
 - The server does not implement OpenAI Batch file expiry or object storage; files

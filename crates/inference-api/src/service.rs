@@ -10,7 +10,7 @@ use tokio::time::timeout;
 
 use crate::engine::{CallContext, ChatStream, Engine};
 use crate::error::ApiError;
-use crate::stream::aggregate_chat;
+use crate::stream::{ResponseAccumulator, aggregate_chat};
 use crate::types::{
     Capabilities, ChatEvent, ChatRequest, ChatResponse, DecisionRequest, DecisionResponse,
     EmbeddingRequest, EmbeddingResponse, ModelCard, Usage,
@@ -409,6 +409,7 @@ impl InferenceService {
         model: String,
         started: Instant,
     ) -> ChatStream {
+        let accumulator = ResponseAccumulator::new(&model);
         Box::pin(ObservedStream {
             inner,
             observer: self.observer.clone(),
@@ -416,11 +417,10 @@ impl InferenceService {
             model,
             started,
             first_token: None,
-            usage: None,
             status: 200,
             error: None,
             bytes_out: 0,
-            response_text: String::new(),
+            accumulator,
             finished: false,
         })
     }
@@ -563,11 +563,10 @@ struct ObservedStream {
     model: String,
     started: Instant,
     first_token: Option<Duration>,
-    usage: Option<Usage>,
     status: u16,
     error: Option<ApiError>,
     bytes_out: u64,
-    response_text: String,
+    accumulator: ResponseAccumulator,
     finished: bool,
 }
 
@@ -585,18 +584,27 @@ impl ObservedStream {
             .as_ref()
             .map(|error| error.status)
             .unwrap_or(if cancelled { 499 } else { self.status });
+        let response = self
+            .accumulator
+            .is_captured()
+            .then(|| std::mem::take(&mut self.accumulator).into_response());
+        let usage = response
+            .as_ref()
+            .and_then(|response| response.usage.clone());
+        let response_body = response
+            .as_ref()
+            .and_then(|response| serde_json::to_value(response).ok());
         let outcome = CallOutcome {
             operation: "chat".to_string(),
             model: std::mem::take(&mut self.model),
             status,
-            usage: self.usage.take(),
+            usage,
             error: self.error.take(),
             latency: self.started.elapsed(),
             first_token: self.first_token,
             cancelled,
             bytes_out: self.bytes_out,
-            response_body: (!self.response_text.is_empty())
-                .then(|| serde_json::json!({"content": std::mem::take(&mut self.response_text)})),
+            response_body,
         };
         let context = self.context.clone();
         tokio::spawn(async move {
@@ -614,17 +622,11 @@ impl Stream for ObservedStream {
                 if self.first_token.is_none() {
                     self.first_token = Some(self.started.elapsed());
                 }
-                match &event {
-                    ChatEvent::Usage(usage) => {
-                        self.usage.get_or_insert_with(Default::default).merge(usage);
-                    }
-                    ChatEvent::Delta { delta, .. } => {
-                        if let Some(content) = &delta.content {
-                            self.bytes_out = self.bytes_out.saturating_add(content.len() as u64);
-                            self.response_text.push_str(content);
-                        }
-                    }
-                    _ => {}
+                self.accumulator.apply(&event);
+                if let ChatEvent::Delta { delta, .. } = &event
+                    && let Some(content) = &delta.content
+                {
+                    self.bytes_out = self.bytes_out.saturating_add(content.len() as u64);
                 }
                 Poll::Ready(Some(Ok(event)))
             }
@@ -661,11 +663,11 @@ mod tests {
     use std::sync::Arc;
 
     use async_trait::async_trait;
-    use futures_util::stream;
+    use futures_util::{StreamExt, stream};
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
     use super::*;
-    use crate::types::{Message, ModelCard};
+    use crate::types::{ChatDelta, FunctionCallDelta, Message, ModelCard, ToolCallDelta};
 
     struct SlowEngine {
         delay: Duration,
@@ -816,6 +818,192 @@ mod tests {
         let outcome = outcomes.recv().await.expect("outcome");
         assert_eq!(outcome.status, 404);
         assert!(outcomes.try_recv().is_err());
+    }
+
+    struct RichStreamEngine;
+
+    #[async_trait]
+    impl Engine for RichStreamEngine {
+        fn models(&self) -> Vec<ModelCard> {
+            vec![ModelCard::new("rich").with_capabilities(Capabilities {
+                chat: true,
+                streaming: true,
+                reasoning: true,
+                ..Capabilities::new()
+            })]
+        }
+
+        fn capabilities(&self, model: &str) -> Option<Capabilities> {
+            (model == "rich").then(|| Capabilities {
+                chat: true,
+                streaming: true,
+                reasoning: true,
+                ..Capabilities::new()
+            })
+        }
+
+        async fn chat(
+            &self,
+            _request: ChatRequest,
+            _context: CallContext,
+        ) -> Result<ChatStream, ApiError> {
+            Ok(Box::pin(stream::iter(vec![
+                Ok(ChatEvent::Start {
+                    id: "chatcmpl-rich".to_string(),
+                    model: "rich".to_string(),
+                    created: 1,
+                    provider: Some("test".to_string()),
+                }),
+                Ok(ChatEvent::Delta {
+                    index: 0,
+                    delta: ChatDelta {
+                        reasoning: Some("plan".to_string()),
+                        ..ChatDelta::default()
+                    },
+                }),
+                Ok(ChatEvent::Delta {
+                    index: 0,
+                    delta: ChatDelta {
+                        tool_calls: Some(vec![ToolCallDelta {
+                            index: 0,
+                            id: Some("call_1".to_string()),
+                            kind: Some("function".to_string()),
+                            function: Some(FunctionCallDelta {
+                                name: Some("weather".to_string()),
+                                arguments: Some("{\"city\":\"Paris\"}".to_string()),
+                                ..FunctionCallDelta::default()
+                            }),
+                            ..ToolCallDelta::default()
+                        }]),
+                        ..ChatDelta::default()
+                    },
+                }),
+                Ok(ChatEvent::Delta {
+                    index: 0,
+                    delta: ChatDelta {
+                        content: Some("answer".to_string()),
+                        ..ChatDelta::default()
+                    },
+                }),
+                Ok(ChatEvent::Usage(Usage::new(4, 2))),
+                Ok(ChatEvent::Finish {
+                    index: 0,
+                    reason: crate::types::FinishReason::ToolCalls,
+                }),
+                Ok(ChatEvent::Done),
+            ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn observed_stream_captures_content_reasoning_and_tool_calls() {
+        let (finished, mut outcomes) = unbounded_channel();
+        let observer = RecordingObserver {
+            finished,
+            started: None,
+        };
+        let service =
+            InferenceService::from_engine(RichStreamEngine).with_observer(Arc::new(observer));
+        let request = ChatRequest {
+            model: "rich".to_string(),
+            messages: vec![Message::user("hi")],
+            stream: Some(true),
+            ..ChatRequest::default()
+        };
+        let mut stream = service
+            .chat(request, CallContext::new())
+            .await
+            .expect("stream");
+        while let Some(event) = stream.next().await {
+            event.expect("event");
+        }
+        let outcome = tokio::time::timeout(Duration::from_secs(1), outcomes.recv())
+            .await
+            .expect("finish should be reported")
+            .expect("outcome");
+        assert_eq!(outcome.status, 200);
+        assert_eq!(
+            outcome.usage.as_ref().map(|usage| usage.total_tokens),
+            Some(6)
+        );
+        let body = outcome.response_body.expect("response body");
+        assert_eq!(body["choices"][0]["message"]["content"], "answer");
+        assert_eq!(body["choices"][0]["message"]["reasoning"], "plan");
+        assert_eq!(
+            body["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "weather"
+        );
+        assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(body["usage"]["total_tokens"], 6);
+    }
+
+    #[tokio::test]
+    async fn observed_stream_captures_a_reasoning_only_body() {
+        struct ReasoningOnlyEngine;
+
+        #[async_trait]
+        impl Engine for ReasoningOnlyEngine {
+            fn models(&self) -> Vec<ModelCard> {
+                vec![ModelCard::new("rich").with_capabilities(Capabilities {
+                    chat: true,
+                    streaming: true,
+                    reasoning: true,
+                    ..Capabilities::new()
+                })]
+            }
+
+            fn capabilities(&self, model: &str) -> Option<Capabilities> {
+                (model == "rich").then(|| Capabilities {
+                    chat: true,
+                    streaming: true,
+                    reasoning: true,
+                    ..Capabilities::new()
+                })
+            }
+
+            async fn chat(
+                &self,
+                _request: ChatRequest,
+                _context: CallContext,
+            ) -> Result<ChatStream, ApiError> {
+                Ok(Box::pin(stream::iter(vec![
+                    Ok(ChatEvent::Delta {
+                        index: 0,
+                        delta: ChatDelta {
+                            reasoning: Some("only reasoning".to_string()),
+                            ..ChatDelta::default()
+                        },
+                    }),
+                    Ok(ChatEvent::Done),
+                ])))
+            }
+        }
+
+        let (finished, mut outcomes) = unbounded_channel();
+        let observer = RecordingObserver {
+            finished,
+            started: None,
+        };
+        let service =
+            InferenceService::from_engine(ReasoningOnlyEngine).with_observer(Arc::new(observer));
+        let request = ChatRequest {
+            model: "rich".to_string(),
+            messages: vec![Message::user("hi")],
+            ..ChatRequest::default()
+        };
+        let mut stream = service
+            .chat(request, CallContext::new())
+            .await
+            .expect("stream");
+        while let Some(event) = stream.next().await {
+            event.expect("event");
+        }
+        let outcome = tokio::time::timeout(Duration::from_secs(1), outcomes.recv())
+            .await
+            .expect("finish should be reported")
+            .expect("outcome");
+        let body = outcome.response_body.expect("reasoning-only body");
+        assert_eq!(body["choices"][0]["message"]["reasoning"], "only reasoning");
     }
 
     #[tokio::test(start_paused = true)]

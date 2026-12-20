@@ -309,8 +309,10 @@ Postgres-backed tests use the schema `DATABASE_URL`; the defaults match
   cloud sync is not included.
 - Batch workers are at-least-once per claimed item with bounded retries; a
   worker crash while an item is `running` needs a future lease/reaper.
-- Request bodies are logged only for non-streaming responses plus streamed text;
-  tool-call and reasoning deltas are not reconstructed in body logs.
+- Request bodies and response bodies are logged only when the token uses
+  `bodies` logging. Streaming responses are logged as the aggregated canonical
+  response, including content, reasoning, tool calls, finish reason and usage.
+  Long body strings are capped at 64 KiB per string before storage.
 - HomeID has no dynamic client registration, so MCP clients that require
   automatic OAuth client registration must use a manually registered client or
   an `sk-mg-` management token.

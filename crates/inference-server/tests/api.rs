@@ -98,6 +98,56 @@ async fn upstream() -> String {
     format!("http://{address}/v1")
 }
 
+/// An upstream that emits reasoning aliases and tool calls.
+async fn reasoning_upstream() -> String {
+    async fn chat() -> Response {
+        let chunk = json!({
+            "id": "chatcmpl-upstream",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "upstream-model",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "role": "assistant",
+                    "content": "pong",
+                    "reasoning_content": "plan",
+                    "reasoning_details": [{"type": "reasoning.text", "text": "plan"}],
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "weather", "arguments": "{\"city\":\"Paris\"}"}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        });
+        let usage = json!({
+            "id": "chatcmpl-upstream",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": "upstream-model",
+            "choices": [],
+            "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
+        });
+        let body = format!("data: {chunk}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
+        (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            body,
+        )
+            .into_response()
+    }
+    let app = axum::Router::new().route("/v1/chat/completions", post(chat));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    format!("http://{address}/v1")
+}
+
 struct Seed {
     pool: PgPool,
     token: String,
@@ -483,6 +533,101 @@ async fn logging_mode_can_be_changed_for_an_existing_token() {
         detail.record.response_body.as_ref().unwrap()["choices"][0]["message"]["content"],
         "pong"
     );
+}
+
+#[tokio::test]
+async fn streaming_body_logging_stores_reasoning_and_tool_calls() {
+    let Seed { pool, token: _ } = seed().await;
+    let upstream = reasoning_upstream().await;
+    sqlx::query("update providers set base_url = $1")
+        .bind(&upstream)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let store = Arc::new(PostgresStore::new(pool.clone()));
+    let master_key = MasterKey::new([6u8; 32]);
+    let (app, _engine, _inference) = build_api(store.clone(), &master_key).await.unwrap();
+    let user_id: Uuid = sqlx::query_scalar("select id from users limit 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let token = TokenStore::new(store)
+        .create(
+            user_id,
+            "stream-bodies",
+            vec!["*".to_string()],
+            None,
+            "bodies",
+            1.0,
+            None,
+        )
+        .await
+        .unwrap()
+        .plaintext;
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from(
+                    json!({
+                        "model": "test-model",
+                        "stream": true,
+                        "messages": [{"role": "user", "content": "ping"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let sse = String::from_utf8(
+        to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(sse.contains("\"reasoning\":\"plan\""), "{sse}");
+    assert!(sse.contains("weather"), "{sse}");
+
+    let mut body = None;
+    for _ in 0..100 {
+        if let Some(row) = sqlx::query(
+            "select response_body from request_logs where response_body is not null order by created_at desc limit 1",
+        )
+        .fetch_optional(&pool)
+        .await
+        .unwrap()
+        {
+            body = row.try_get("response_body").ok();
+            if body.is_some() {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let body: Value = body.expect("streaming response body");
+    assert_eq!(body["choices"][0]["message"]["content"], "pong");
+    assert_eq!(body["choices"][0]["message"]["reasoning"], "plan");
+    assert_eq!(
+        body["choices"][0]["message"]["reasoning_details"][0]["type"],
+        "reasoning.text"
+    );
+    assert_eq!(
+        body["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        "weather"
+    );
+    assert_eq!(
+        body["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+        "{\"city\":\"Paris\"}"
+    );
+    assert_eq!(body["choices"][0]["finish_reason"], "tool_calls");
+    assert_eq!(body["usage"]["total_tokens"], 7);
 }
 
 #[tokio::test]

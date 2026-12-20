@@ -129,12 +129,13 @@ impl ApiObserver for DbObserver {
 }
 
 fn redact_body(value: &Value) -> Value {
+    const STRING_LIMIT: usize = 64 * 1024;
     match value {
         Value::String(text) if text.starts_with("data:") && text.len() > 128 => {
             Value::String(format!("[redacted data URL: {} chars]", text.len()))
         }
-        Value::String(text) if text.len() > 4096 => {
-            let prefix: String = text.chars().take(4096).collect();
+        Value::String(text) if text.len() > STRING_LIMIT => {
+            let prefix: String = text.chars().take(STRING_LIMIT).collect();
             Value::String(format!("{prefix}… [{} chars]", text.len()))
         }
         Value::Array(values) => Value::Array(values.iter().map(redact_body).collect()),
@@ -144,5 +145,30 @@ fn redact_body(value: &Value) -> Value {
                 .collect(),
         ),
         other => other.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn redaction_keeps_64_kib_strings_and_caps_longer_ones() {
+        let kept = "r".repeat(64 * 1024);
+        let value = redact_body(&json!({"reasoning": kept}));
+        assert_eq!(value["reasoning"].as_str(), Some(kept.as_str()));
+
+        let long = "x".repeat(64 * 1024 + 1);
+        let value = redact_body(&json!({"reasoning": long}));
+        let text = value["reasoning"].as_str().expect("string");
+        assert!(text.ends_with("… [65537 chars]"), "{text}");
+
+        let data = format!("data:image/png;base64,{}", "a".repeat(200));
+        assert_eq!(
+            redact_body(&json!(data)),
+            json!(format!("[redacted data URL: {} chars]", data.len()))
+        );
     }
 }
